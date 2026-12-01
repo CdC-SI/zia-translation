@@ -16,8 +16,9 @@ import reactor.core.publisher.Flux;
  * reason {@code length} and partial or empty content (empty when the cap is reached while reasoning), and callers
  * that read only {@code .content()} would take a truncated OCR or translation for a complete one.
  * <p>
- * Ordered just before the model call, inside the tool-calling loop: every model answer is checked, the
- * intermediate tool-call answers included.
+ * Ordered just outside {@link PromptSizeLoggingAdvisor}, inside the tool-calling loop: every model answer is
+ * logged before being checked here, so a capped answer's usage and text are visible even though this advisor
+ * then fails the call.
  */
 class FinishReasonAdvisor implements CallAdvisor, StreamAdvisor {
 
@@ -59,6 +60,7 @@ class FinishReasonAdvisor implements CallAdvisor, StreamAdvisor {
     @Override
     public int getOrder() {
         // ChatModelCallAdvisor and ChatModelStreamAdvisor, which call the model, are at LOWEST_PRECEDENCE.
-        return Ordered.LOWEST_PRECEDENCE - 1;
+        // One step before that: PromptSizeLoggingAdvisor (LOWEST_PRECEDENCE - 1) logs the response first.
+        return Ordered.LOWEST_PRECEDENCE - 2;
     }
 }

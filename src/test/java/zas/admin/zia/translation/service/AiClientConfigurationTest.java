@@ -5,9 +5,12 @@ import io.micrometer.observation.ObservationRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import reactor.test.StepVerifier;
 import zas.admin.zia.translation.service.glossary.AcronymLookupTool;
 
@@ -25,6 +28,7 @@ import java.util.function.IntFunction;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@ExtendWith(OutputCaptureExtension.class)
 class AiClientConfigurationTest {
 
     private static final String COMPLETION_RESPONSE = """
@@ -154,6 +158,27 @@ class AiClientConfigurationTest {
 
         assertThatThrownBy(() -> client.prompt().user("hello").call().content())
                 .isInstanceOf(IncompleteGenerationException.class);
+    }
+
+    @Test
+    void answerCutByMaxTokensCapIsLoggedBeforeFailing(CapturedOutput output) {
+        // FinishReasonAdvisor throws on finish_reason=length: PromptSizeLoggingAdvisor must have logged the
+        // usage and finish reason of that answer first, or the diagnosis of a capped generation is lost.
+        responder.set(n -> TRUNCATED_RESPONSE);
+        ChatClient client = new AiClientConfiguration()
+                .visionChatClient(baseUrl(), "test-model", "secret-key", 8192, 2, true, ObservationRegistry.NOOP);
+
+        assertThatThrownBy(() -> client.prompt().user("hello").call().content())
+                .isInstanceOf(IncompleteGenerationException.class);
+        assertThat(output.getAll())
+                .contains("completionTokens=8192")
+                .containsIgnoringCase("finishReason=length");
+    }
+
+    @Test
+    void promptSizeLoggingAdvisorSitsCloserToTheModelThanFinishReasonAdvisor() {
+        // A higher order runs later on the request, so it sees the response first.
+        assertThat(new PromptSizeLoggingAdvisor().getOrder()).isGreaterThan(new FinishReasonAdvisor().getOrder());
     }
 
     @Test

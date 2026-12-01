@@ -22,10 +22,12 @@ import java.util.List;
 
 /**
  * Diagnostic: logs the size of every prompt sent to the model and the usage it reports. Added to the chat clients
- * only when {@code zia.internal.prompt-size-logging.enabled=true}. Ordered inside the tool-calling loop
- * (like {@link FinishReasonAdvisor}): each round of the loop is logged, so a prompt that grows with tool calls
- * shows up round after round. Sizes and counts go to INFO; the tool-call arguments (fragments of the submitted
- * text) go to DEBUG only.
+ * only when {@code zia.internal.prompt-size-logging.enabled=true}. Ordered inside the tool-calling loop, just
+ * inside (closer to the model than) {@link FinishReasonAdvisor}: each round of the loop is logged, so a prompt
+ * that grows with tool calls shows up round after round, and an answer cut off by the max-tokens cap is logged
+ * here before {@link FinishReasonAdvisor} fails the call on it. Sizes and counts go to INFO; the tool-call
+ * arguments and the full answer text (fragments of the submitted text, or of a capped/looping answer) go to
+ * DEBUG only.
  */
 class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
 
@@ -74,6 +76,7 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
                 finishReason(response), toolCalls.size(), answerChars(response));
         if (log.isDebugEnabled()) {
             toolCalls.forEach(call -> log.debug("LLM answer round {}: tool call {} {}", round, call.name(), call.arguments()));
+            answerTexts(response).forEach(text -> log.debug("LLM answer round {}: answer text: {}", round, text));
         }
     }
 
@@ -115,6 +118,14 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
                 .sum();
     }
 
+    private static List<String> answerTexts(ChatClientResponse response) {
+        return generations(response).stream()
+                .map(Generation::getOutput)
+                .filter(output -> output != null && output.getText() != null)
+                .map(AssistantMessage::getText)
+                .toList();
+    }
+
     private static List<Generation> generations(ChatClientResponse response) {
         ChatResponse chatResponse = response.chatResponse();
         return chatResponse == null ? List.of() : chatResponse.getResults();
@@ -127,8 +138,9 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
 
     @Override
     public int getOrder() {
-        // Inside the tool-calling loop, just before FinishReasonAdvisor (LOWEST_PRECEDENCE - 1).
-        return Ordered.LOWEST_PRECEDENCE - 2;
+        // Innermost of the diagnostic advisors, just before the model call: logs every response, including
+        // one with finishReason=length, before FinishReasonAdvisor (LOWEST_PRECEDENCE - 2) can throw on it.
+        return Ordered.LOWEST_PRECEDENCE - 1;
     }
 
     /**
