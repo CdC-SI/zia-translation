@@ -214,6 +214,27 @@ class AiClientConfigurationTest {
     }
 
     @Test
+    void streamedAnswerAtInfoLevelIsCountedButItsTextIsNotLogged(CapturedOutput output) {
+        contentType.set("text/event-stream");
+        responder.set(n -> STREAM_CHUNK.formatted("bon", "null") + STREAM_CHUNK.formatted("jour", "\"stop\"")
+                + "data: [DONE]\n\n");
+        ChatClient client = new AiClientConfiguration()
+                .llmChatClient(baseUrl(), "test-model", "secret-key", 8192, 2, true, ObservationRegistry.NOOP);
+        Logger advisorLogger = (Logger) LoggerFactory.getLogger(PromptSizeLoggingAdvisor.class);
+        Level previousLevel = advisorLogger.getLevel();
+        advisorLogger.setLevel(Level.INFO);
+        try {
+            client.prompt().user("hello").stream().content().collectList().block(Duration.ofSeconds(10));
+        } finally {
+            advisorLogger.setLevel(previousLevel);
+        }
+
+        assertThat(output.getAll())
+                .contains("7 answer chars, stream ended by onComplete")
+                .doesNotContain("answer text:");
+    }
+
+    @Test
     void promptSizeLoggingAdvisorSitsCloserToTheModelThanFinishReasonAdvisor() {
         // A higher order runs later on the request, so it sees the response first.
         assertThat(new PromptSizeLoggingAdvisor().getOrder()).isGreaterThan(new FinishReasonAdvisor().getOrder());
