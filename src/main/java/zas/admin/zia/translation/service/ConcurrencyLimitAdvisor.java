@@ -47,13 +47,14 @@ class ConcurrencyLimitAdvisor implements CallAdvisor, StreamAdvisor {
     @Override
     public Flux<ChatClientResponse> adviseStream(ChatClientRequest request, StreamAdvisorChain chain) {
         // waiting for a slot blocks: done on boundedElastic, never on a Reactor event-loop thread
-        return Flux.usingWhen(
-                Mono.fromCallable(() -> {
+        return Flux.using(
+                () -> {
                     acquire();
                     return Boolean.TRUE;
-                }).subscribeOn(Schedulers.boundedElastic()),
+                },
                 slot -> chain.nextStream(request),
-                slot -> Mono.fromRunnable(slots::release));
+                slot -> slots.release())
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     /** Waits for a slot; a cancelled page task (interrupted) stops waiting instead of calling the model. */
