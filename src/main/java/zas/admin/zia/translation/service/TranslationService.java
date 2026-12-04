@@ -170,13 +170,14 @@ public class TranslationService {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
         // the document is opened once and closed when the stream completes, fails or is cancelled
-        return Flux.usingWhen(
-                Mono.fromCallable(() -> openPages(file)).subscribeOn(translationScheduler),
+        return Flux.using(
+                () -> openPages(file),
                 // up to pages-in-flight pages translated at once; their events are still emitted page after page
                 pages -> Flux.range(0, pages.pageCount())
                         .flatMapSequential(index -> streamPageTranslation(pages, index, language, resolvedStrategy),
                                 pagesInFlight),
-                pages -> Mono.fromRunnable(() -> closeQuietly(pages)));
+                TranslationService::closeQuietly)
+                .subscribeOn(translationScheduler);
     }
 
     private Flux<TranslationStreamEvent> streamPageTranslation(DocumentPages pages, int index, TargetLanguage targetLanguage, TranslationStrategy strategy) {
