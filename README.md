@@ -28,6 +28,12 @@ Deux stratégies existent :
 
 Un pied de page signale que le document a été traduit par une IA.
 
+Les jobs asynchrones (`/pdf`, `/md`, extractions) gardent leur fichier en mémoire jusqu'à leur fin. Deux limites
+protègent la mémoire ; au-delà, la réponse est un `429` avec `Retry-After` :
+- `zia.translation.async.queue-capacity` (`ZIA_TRANSLATION_ASYNC_QUEUE_CAPACITY`, 100) : jobs en attente ;
+- `zia.translation.async.max-queued-size` (`ZIA_TRANSLATION_ASYNC_MAX_QUEUED_SIZE`, 512MB) : taille totale des
+  documents des jobs acceptés, à garder bien en dessous du heap (`-Xmx`).
+
 ### Extraction de données (`/api/v1`)
 
 | Route | Description |
@@ -94,7 +100,9 @@ Le service fait les vérifications suivantes :
    JPEG 2000 (pas de décodeur, licence JJ2000 non retenue ; les scans JBIG2 sont décodés).
 
 Le job est créé à l'état `PENDING` et confié à l'exécuteur asynchrone. La réponse est un `202`, avec les en-têtes
-`Location` et `Retry-After`. Si l'exécuteur est saturé, la réponse est un `429`.
+`Location` et `Retry-After`. Si l'exécuteur est saturé, ou si les documents des jobs acceptés (en attente ou en
+cours, traduction et extraction confondues) dépassent `zia.translation.async.max-queued-size` (512 MB par défaut),
+la réponse est un `429` avec `Retry-After`.
 
 ### 2.2 Profils d'extraction
 
