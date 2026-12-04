@@ -144,7 +144,7 @@ public class TranslationService {
         DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(documentBytes).orElseThrow(() -> {
             log.warn("Document memory budget full ({} of {} bytes reserved), rejected {} job of {} bytes",
                     memoryBudget.reservedBytes(), memoryBudget.maxBytes(), outputFormat, documentBytes);
-            return new TranslationCapacityExceededException("Too many documents waiting, retry later.");
+            return new TranslationCapacityExceededException("Too many documents waiting, retry later.", null);
         });
         TranslationJob job;
         try {
