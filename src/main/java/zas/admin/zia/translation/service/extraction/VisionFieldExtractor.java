@@ -52,10 +52,12 @@ class VisionFieldExtractor {
 
     private static final String DETAILED_RULES = """
             - Each value is an object {value, evidence, confidence, page}. If a value is not printed, set "value" \
-            and "evidence" to null and "confidence" to 0.
+            and "evidence" to null and "confidence" to "low".
             - "value" is the value written in the requested format.
             - "evidence" is the exact text the value is read from, copied as printed (with its label when it helps).
-            - "confidence" is your confidence, between 0 and 1, that the value is exactly the one printed.
+            - "confidence" is your confidence that the value is exactly the one printed: \
+            """ + ConfidenceLevel.DEFINITIONS + """
+            .
             - "page" is the page of the file (as numbered in the request) the value is read on.
             - "documentType" is a short free classification of the document, null if unknown.
             - "warnings" lists anything a reviewer should know (unreadable area, cut page, ambiguous value...). \
@@ -343,10 +345,7 @@ class VisionFieldExtractor {
         if (node.isObject()) {
             rawValue = textOrNull(node.get(VALUE));
             evidence = textOrNull(node.get(EVIDENCE));
-            JsonNode confidenceNode = node.get(CONFIDENCE);
-            if (confidenceNode != null && confidenceNode.isNumber()) {
-                modelConfidence = confidenceNode.asDouble();
-            }
+            modelConfidence = ConfidenceLevel.toScore(node.get(CONFIDENCE));
             JsonNode pageNode = node.get(PAGE);
             if (pageNode != null && pageNode.isIntegralNumber() && pages.contains(pageNode.asInt())) {
                 page = pageNode.asInt();

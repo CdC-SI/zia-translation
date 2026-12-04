@@ -29,7 +29,7 @@ class ExtractionSchemaGeneratorTest {
         assertThat(gln.get("description").asString()).contains("GLN").contains("value is null if not found");
         assertThat(gln.get("properties").get("value").get("type").toString()).isEqualTo("[\"string\",\"null\"]");
         assertThat(gln.get("properties").get("evidence").get("type").toString()).isEqualTo("[\"string\",\"null\"]");
-        assertThat(gln.get("properties").get("confidence").get("type").asString()).isEqualTo("number");
+        assertThat(gln.get("properties").get("confidence").get("type").asString()).isEqualTo("string");
         assertThat(fields.get("properties").get("patient.sex").get("properties").get("value").get("enum").toString())
                 .isEqualTo("[\"male\",\"female\",null]");
 
@@ -37,6 +37,26 @@ class ExtractionSchemaGeneratorTest {
         assertThat(services.get("type").asString()).isEqualTo("array");
         assertStrict(services.get("items"), "amount");
         assertThat(schema.toString()).doesNotContain("\"format\"").doesNotContain("\"pattern\"");
+    }
+
+    @Test
+    void generate_asksConfidenceAsLabel_withoutTouchingOtherProperties() {
+        ObjectNode schema = ExtractionSchemaGenerator.generate(List.of(GLN), List.of(SERVICES), false, true);
+
+        JsonNode gln = schema.get("properties").get("fields").get("properties").get("biller.gln").get("properties");
+        JsonNode amount = schema.get("properties").get("collections").get("properties").get("services")
+                .get("items").get("properties").get("amount").get("properties");
+        for (JsonNode field : List.of(gln, amount)) {
+            JsonNode confidence = field.get("confidence");
+            assertThat(confidence.get("type").asString()).isEqualTo("string");
+            assertThat(confidence.get("enum").toString()).isEqualTo("[\"high\",\"medium\",\"low\"]");
+            assertThat(confidence.get("description").asString()).contains("\"high\":", "\"medium\":", "\"low\":");
+            assertThat(field.get("value").has("enum")).isFalse();
+            assertThat(field.get("evidence").toString())
+                    .isEqualTo("{\"type\":[\"string\",\"null\"],"
+                            + "\"description\":\"Text exactly as printed in the document, null if not found\"}");
+            assertThat(field.get("page").get("type").toString()).isEqualTo("[\"integer\",\"null\"]");
+        }
     }
 
     @Test
