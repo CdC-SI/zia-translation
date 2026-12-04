@@ -6,6 +6,7 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.util.unit.DataSize;
 import tools.jackson.databind.json.JsonMapper;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.parser.DocumentParser;
 import zas.admin.zia.translation.service.parser.TestDocumentPages;
 
@@ -46,6 +47,7 @@ class ExtractionServiceTest {
     private DocumentParser imageParser;
     private final List<Runnable> scheduled = new ArrayList<>();
     private Executor executor = scheduled::add;
+    private DocumentMemoryBudget memoryBudget = new DocumentMemoryBudget(DataSize.ofMegabytes(512), DataSize.ofKilobytes(1));
 
     @BeforeEach
     void setUp() throws IOException {
@@ -69,12 +71,12 @@ class ExtractionServiceTest {
 
     private ExtractionService service(int maxPages) {
         return new ExtractionService(jobStore, resolver, extractor, classifier,
-                List.of(pdfParser, imageParser), executor, DataSize.ofKilobytes(1), maxPages, 4);
+                List.of(pdfParser, imageParser), executor, memoryBudget, DataSize.ofKilobytes(1), maxPages, 4);
     }
 
     private ExtractionService classifyingService(int maxPages, int maxImagesPerCall) {
         return new ExtractionService(jobStore, classifyingResolver, extractor, classifier,
-                List.of(pdfParser, imageParser), executor, DataSize.ofKilobytes(1), maxPages, maxImagesPerCall);
+                List.of(pdfParser, imageParser), executor, memoryBudget, DataSize.ofKilobytes(1), maxPages, maxImagesPerCall);
     }
 
     private static MockMultipartFile file(byte[] bytes, String contentType) {
@@ -146,9 +148,42 @@ class ExtractionServiceTest {
         assertThatThrownBy(() -> service.submit("key", pdf(PDF), CONTEXT))
                 .isInstanceOf(ExtractionService.ExtractionCapacityExceededException.class);
 
+        assertThat(memoryBudget.reservedBytes()).as("bytes given back when the executor refuses the job").isZero();
         executor = scheduled::add;
         assertThat(service(20).submit("key", pdf(PDF), CONTEXT).status()).isEqualTo(ExtractionStatus.PENDING);
         assertThat(scheduled).hasSize(1);
+    }
+
+    // --- document memory budget (zia.translation.async.max-queued-size) ---
+
+    @Test
+    void submit_memoryBudgetFull_forgetsJobAndThrows() throws IOException {
+        memoryBudget = new DocumentMemoryBudget(DataSize.ofBytes(20), DataSize.ofBytes(16));
+        DocumentMemoryBudget.Reservation otherJob = memoryBudget.tryReserve(10).orElseThrow();
+        ExtractionService service = service(20);
+
+        assertThatThrownBy(() -> service.submit("key", pdf(PDF), CONTEXT))
+                .isInstanceOf(ExtractionService.ExtractionCapacityExceededException.class)
+                .hasMessage("Too many documents waiting, retry later.");
+        assertThat(scheduled).isEmpty();
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(10);
+
+        otherJob.release();   // the key was forgotten: the retry creates the job
+        assertThat(service.submit("key", pdf(PDF), CONTEXT).status()).isEqualTo(ExtractionStatus.PENDING);
+        assertThat(scheduled).hasSize(1);
+    }
+
+    @Test
+    void submit_documentCountedUntilTheJobEnds_andOnlyOncePerKey() throws IOException {
+        when(pdfParser.open(any())).thenThrow(new IOException("unreadable"));   // the job ends quickly (failed)
+        ExtractionService service = service(20);
+
+        service.submit("key", pdf(PDF), CONTEXT);
+        service.submit("key", pdf(PDF), CONTEXT);   // same key: the existing job, nothing reserved
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(PDF.length);
+
+        scheduled.forEach(Runnable::run);
+        assertThat(memoryBudget.reservedBytes()).isZero();
     }
 
     @Test

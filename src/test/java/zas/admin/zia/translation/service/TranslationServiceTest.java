@@ -6,12 +6,14 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.util.unit.DataSize;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.image.ImagePreprocessingException;
 import zas.admin.zia.translation.service.llm.TextTranslationService;
 import zas.admin.zia.translation.service.ocr.OcrExtractionService;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.job.JobOutputFormat;
 import zas.admin.zia.translation.service.job.JobStatus;
 import zas.admin.zia.translation.service.job.TranslationJob;
@@ -27,6 +29,7 @@ import zas.admin.zia.translation.service.storage.PdfStorageService;
 
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.Executor;
@@ -67,6 +70,8 @@ class TranslationServiceTest {
     @Mock
     private MarkdownStorageService markdownStorageService;
 
+    private DocumentMemoryBudget memoryBudget = new DocumentMemoryBudget(DataSize.ofMegabytes(512), DataSize.ofMegabytes(10));
+
     private TranslationService dualService;
     private TranslationService singleService;
 
@@ -82,12 +87,12 @@ class TranslationServiceTest {
 
         dualService = new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "dual", "10MB", 20000, 1);
 
         singleService = new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "single", "10MB", 20000, 1);
     }
 
@@ -113,7 +118,7 @@ class TranslationServiceTest {
     void translateToText_fileTooLarge_throwsInvalidDocumentException() {
         TranslationService service = new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "dual", "1KB", 20000, 1);
         byte[] bigContent = new byte[2048];
         bigContent[0] = '%'; bigContent[1] = 'P'; bigContent[2] = 'D'; bigContent[3] = 'F';
@@ -354,7 +359,7 @@ class TranslationServiceTest {
     void translatePlainText_textTooLong_throwsInvalidDocumentException() {
         TranslationService service = new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "dual", "10MB", 10, 1);
 
         assertThatThrownBy(() -> service.translatePlainText("This text is way too long", "fr"))
@@ -459,7 +464,7 @@ class TranslationServiceTest {
     void constructor_invalidStrategyValue_throwsException() {
         assertThatThrownBy(() -> new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "invalid-strategy", "10MB", 20000, 1))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("invalid-strategy");
@@ -538,6 +543,54 @@ class TranslationServiceTest {
 
         verify(translationJobStore).delete("job-rejected-pdf");
         verify(translationJobStore, never()).markProcessing(anyString());
+        assertThat(memoryBudget.reservedBytes()).as("bytes given back when the executor refuses the job").isZero();
+    }
+
+    // --- document memory budget (zia.translation.async.max-queued-size) ---
+
+    @Test
+    void submitPdfTranslation_memoryBudgetFull_rejectsWithoutCreatingAJob() {
+        memoryBudget = new DocumentMemoryBudget(DataSize.ofBytes(10), DataSize.ofBytes(8));
+        memoryBudget.tryReserve(5);   // another job holds 5 bytes: the 8-byte PDF does not fit
+        MockMultipartFile file = new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES);
+
+        assertThatThrownBy(() -> serviceWithExecutor(Runnable::run).submitPdfTranslation(file, "fr", null))
+                .isInstanceOf(TranslationCapacityExceededException.class)
+                .hasMessage("Too many documents waiting, retry later.");
+
+        verify(translationJobStore, never()).createPendingJob(any());
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(5);
+    }
+
+    @Test
+    void submitMarkdownTranslation_documentCountedUntilTheJobEnds() throws IOException {
+        List<Runnable> queued = new ArrayList<>();
+        when(translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN)).thenReturn(
+                new TranslationJob("job-queued", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.MARKDOWN));
+        when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(1));
+        when(ocrService.extractText(any())).thenReturn("text");
+        when(textTranslationService.translatePage(any(), any(TargetLanguage.class), eq(true))).thenReturn("# Page");
+        MockMultipartFile file = new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES);
+
+        serviceWithExecutor(queued::add).submitMarkdownTranslation(file, "fr", null);
+        assertThat(memoryBudget.reservedBytes()).as("waiting in the queue").isEqualTo(PDF_BYTES.length);
+
+        queued.forEach(Runnable::run);
+        verify(translationJobStore).markCompleted("job-queued");
+        assertThat(memoryBudget.reservedBytes()).as("after the job").isZero();
+    }
+
+    @Test
+    void submitPdfTranslation_failingJob_releasesItsBytes() throws IOException {
+        when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
+                new TranslationJob("job-failing", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.PDF));
+        when(pdfParser.open(any())).thenThrow(new IOException("boom"));
+        MockMultipartFile file = new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES);
+
+        dualService.submitPdfTranslation(file, "fr", null);
+
+        verify(translationJobStore).markFailed("job-failing", "PDF translation failed.");
+        assertThat(memoryBudget.reservedBytes()).isZero();
     }
 
     @Test
@@ -570,7 +623,7 @@ class TranslationServiceTest {
     private TranslationService serviceWithExecutor(Executor executor) {
         return new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), executor,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), executor, memoryBudget,
                 "dual", "10MB", 20000, 1);
     }
 
@@ -696,7 +749,7 @@ class TranslationServiceTest {
     private TranslationService parallelService(String strategy, int pagesInFlight) {
         return new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 strategy, "10MB", 20000, pagesInFlight);
     }
 
@@ -868,7 +921,7 @@ class TranslationServiceTest {
 
         assertThatThrownBy(() -> new TranslationService(
                 List.of(pdfParser, imageParser, duplicateParser), ocrService, textTranslationService, pdfGenerationService,
-                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
                 "dual", "10MB", 20000, 1))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Duplicate parser mapping for MIME type 'image/png'");

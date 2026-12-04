@@ -33,6 +33,7 @@ import reactor.core.scheduler.Schedulers;
 import zas.admin.zia.translation.service.dto.TranslationJobResponse;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.image.ImagePreprocessingException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.job.JobOutputFormat;
 import zas.admin.zia.translation.service.job.JobStatus;
 import zas.admin.zia.translation.service.job.TranslationJob;
@@ -67,6 +68,7 @@ public class TranslationService {
     private final MarkdownStorageService markdownStorageService;
     private final TargetLanguageResolver targetLanguageResolver;
     private final Executor translationTaskExecutor;
+    private final DocumentMemoryBudget memoryBudget;
     private final Scheduler translationScheduler;
     private final TranslationStrategy defaultStrategy;
     private final long maxFileSizeBytes;
@@ -83,6 +85,7 @@ public class TranslationService {
             MarkdownStorageService markdownStorageService,
             TargetLanguageResolver targetLanguageResolver,
             @Qualifier("translationTaskExecutor") Executor translationTaskExecutor,
+            DocumentMemoryBudget memoryBudget,
             @Value("${zia.translation.strategy}") String strategy,
             @Value("${zia.translation.pdf.max-file-size}") String maxFileSize,
             @Value("${zia.translation.text.max-length}") int maxTextLength,
@@ -100,6 +103,7 @@ public class TranslationService {
         this.markdownStorageService = markdownStorageService;
         this.targetLanguageResolver = targetLanguageResolver;
         this.translationTaskExecutor = translationTaskExecutor;
+        this.memoryBudget = memoryBudget;
         this.translationScheduler = Schedulers.fromExecutor(translationTaskExecutor);
         this.defaultStrategy = TranslationStrategy.fromString(strategy);
         this.maxFileSizeBytes = parseSize(maxFileSize);
@@ -113,7 +117,7 @@ public class TranslationService {
         DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        TranslationJob job = submitJob(JobOutputFormat.PDF,
+        TranslationJob job = submitJob(JobOutputFormat.PDF, bytes.length,
                 jobId -> processPdfJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
@@ -125,21 +129,40 @@ public class TranslationService {
         DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        TranslationJob job = submitJob(JobOutputFormat.MARKDOWN,
+        TranslationJob job = submitJob(JobOutputFormat.MARKDOWN, bytes.length,
                 jobId -> processMarkdownJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
     }
 
     /**
-     * Creates the job and queues its processing as one step: when the executor is full, the job is removed again
+     * Creates the job and queues its processing as one step. The document's bytes are counted in the shared
+     * {@link DocumentMemoryBudget} until the job ends. When the budget or the executor is full, no job is left behind
      * and the caller gets a {@link TranslationCapacityExceededException} (HTTP 429) instead of a job stuck in PENDING.
      */
-    private TranslationJob submitJob(JobOutputFormat outputFormat, Consumer<String> processing) {
-        TranslationJob job = translationJobStore.createPendingJob(outputFormat);
+    private TranslationJob submitJob(JobOutputFormat outputFormat, long documentBytes, Consumer<String> processing) {
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(documentBytes).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected {} job of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), outputFormat, documentBytes);
+            return new TranslationCapacityExceededException("Too many documents waiting, retry later.");
+        });
+        TranslationJob job;
         try {
-            translationTaskExecutor.execute(() -> processing.accept(job.jobId()));
+            job = translationJobStore.createPendingJob(outputFormat);
+        } catch (RuntimeException exception) {
+            reservation.release();
+            throw exception;
+        }
+        try {
+            translationTaskExecutor.execute(() -> {
+                try {
+                    processing.accept(job.jobId());
+                } finally {
+                    reservation.release();
+                }
+            });
         } catch (RejectedExecutionException exception) {
+            reservation.release();
             translationJobStore.delete(job.jobId());
             log.warn("Translation queue full, rejected {} job", outputFormat);
             throw new TranslationCapacityExceededException("Too many translations in progress, retry later.", exception);
