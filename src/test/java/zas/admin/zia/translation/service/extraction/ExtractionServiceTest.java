@@ -6,9 +6,11 @@ import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.util.unit.DataSize;
 import tools.jackson.databind.json.JsonMapper;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.parser.DocumentParser;
-import zas.admin.zia.translation.service.parser.RenderedPages;
+import zas.admin.zia.translation.service.parser.TestDocumentPages;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -45,6 +47,7 @@ class ExtractionServiceTest {
     private DocumentParser imageParser;
     private final List<Runnable> scheduled = new ArrayList<>();
     private Executor executor = scheduled::add;
+    private DocumentMemoryBudget memoryBudget = new DocumentMemoryBudget(DataSize.ofMegabytes(512), DataSize.ofKilobytes(1));
 
     @BeforeEach
     void setUp() throws IOException {
@@ -62,20 +65,18 @@ class ExtractionServiceTest {
         classifier = mock(PageClassifier.class);
         pdfParser = mock(DocumentParser.class);
         when(pdfParser.supportedMimeTypes()).thenReturn(List.of("application/pdf"));
-        when(pdfParser.renderPages(any(), anyInt())).thenCallRealMethod();
         imageParser = mock(DocumentParser.class);
         when(imageParser.supportedMimeTypes()).thenReturn(List.of("image/png", "image/jpeg"));
-        when(imageParser.renderPages(any(), anyInt())).thenCallRealMethod();
     }
 
     private ExtractionService service(int maxPages) {
         return new ExtractionService(jobStore, resolver, extractor, classifier,
-                List.of(pdfParser, imageParser), executor, DataSize.ofKilobytes(1), maxPages, 4);
+                List.of(pdfParser, imageParser), executor, memoryBudget, DataSize.ofKilobytes(1), maxPages, 4);
     }
 
     private ExtractionService classifyingService(int maxPages, int maxImagesPerCall) {
         return new ExtractionService(jobStore, classifyingResolver, extractor, classifier,
-                List.of(pdfParser, imageParser), executor, DataSize.ofKilobytes(1), maxPages, maxImagesPerCall);
+                List.of(pdfParser, imageParser), executor, memoryBudget, DataSize.ofKilobytes(1), maxPages, maxImagesPerCall);
     }
 
     private static MockMultipartFile file(byte[] bytes, String contentType) {
@@ -147,9 +148,42 @@ class ExtractionServiceTest {
         assertThatThrownBy(() -> service.submit("key", pdf(PDF), CONTEXT))
                 .isInstanceOf(ExtractionService.ExtractionCapacityExceededException.class);
 
+        assertThat(memoryBudget.reservedBytes()).as("bytes given back when the executor refuses the job").isZero();
         executor = scheduled::add;
         assertThat(service(20).submit("key", pdf(PDF), CONTEXT).status()).isEqualTo(ExtractionStatus.PENDING);
         assertThat(scheduled).hasSize(1);
+    }
+
+    // --- document memory budget (zia.translation.async.max-queued-size) ---
+
+    @Test
+    void submit_memoryBudgetFull_forgetsJobAndThrows() throws IOException {
+        memoryBudget = new DocumentMemoryBudget(DataSize.ofBytes(20), DataSize.ofBytes(16));
+        DocumentMemoryBudget.Reservation otherJob = memoryBudget.tryReserve(10).orElseThrow();
+        ExtractionService service = service(20);
+
+        assertThatThrownBy(() -> service.submit("key", pdf(PDF), CONTEXT))
+                .isInstanceOf(ExtractionService.ExtractionCapacityExceededException.class)
+                .hasMessage("Too many documents waiting, retry later.");
+        assertThat(scheduled).isEmpty();
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(10);
+
+        otherJob.release();   // the key was forgotten: the retry creates the job
+        assertThat(service.submit("key", pdf(PDF), CONTEXT).status()).isEqualTo(ExtractionStatus.PENDING);
+        assertThat(scheduled).hasSize(1);
+    }
+
+    @Test
+    void submit_documentCountedUntilTheJobEnds_andOnlyOncePerKey() throws IOException {
+        when(pdfParser.open(any())).thenThrow(new IOException("unreadable"));   // the job ends quickly (failed)
+        ExtractionService service = service(20);
+
+        service.submit("key", pdf(PDF), CONTEXT);
+        service.submit("key", pdf(PDF), CONTEXT);   // same key: the existing job, nothing reserved
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(PDF.length);
+
+        scheduled.forEach(Runnable::run);
+        assertThat(memoryBudget.reservedBytes()).isZero();
     }
 
     @Test
@@ -207,21 +241,22 @@ class ExtractionServiceTest {
     }
 
     @Test
-    void selectParser_usesContentSignatureThenDeclaredType() {
+    void submit_parserChosenFromTheBytesNotTheDeclaredContentType() throws IOException {
         ExtractionService service = service(20);
 
-        assertThat(service.selectParser(PDF, "application/octet-stream")).isSameAs(pdfParser);
-        assertThat(service.selectParser(PNG, "application/pdf")).isSameAs(imageParser);
-        assertThat(service.selectParser(new byte[]{1, 2}, "image/jpeg")).isSameAs(imageParser);
-        assertThatThrownBy(() -> service.selectParser(new byte[]{1, 2}, "application/pdf"))
+        service.submit("key-png", file(PNG, "application/pdf"), CONTEXT);
+        service.submit("key-pdf", file(PDF, "application/octet-stream"), CONTEXT);
+        assertThatThrownBy(() -> service.submit("key-unknown", file(new byte[]{1, 2}, "image/jpeg"), CONTEXT))
                 .isInstanceOf(InvalidDocumentException.class);
-        assertThatThrownBy(() -> service.selectParser(new byte[]{1, 2}, null))
-                .isInstanceOf(InvalidDocumentException.class);
+
+        verify(imageParser).validate(PNG);
+        verify(pdfParser).validate(PDF);
+        assertThat(scheduled).hasSize(2);
     }
 
     @Test
     void process_extractsEachPageAndMergesResult() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(List.of(new byte[]{1}, new byte[]{2}));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(2));
         when(extractor.extract(any(), eq(1), eq(2), any()))
                 .thenReturn(new PageExtraction(1, "invoice",
                         Map.of("biller.gln", new ExtractedField("7601000152916", 0.6, 1, "7601000152916")),
@@ -252,7 +287,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_image_usesImageParser() throws IOException {
-        when(imageParser.renderPages(PNG)).thenReturn(List.of(PNG));
+        when(imageParser.open(PNG)).thenReturn(TestDocumentPages.of(1));
         when(extractor.extract(any(), anyInt(), anyInt(), any()))
                 .thenReturn(new PageExtraction(1, null, Map.of(), Map.of(), List.of()));
         ExtractionService service = service(20);
@@ -261,12 +296,12 @@ class ExtractionServiceTest {
         scheduled.getFirst().run();
 
         assertThat(service.find(jobId).orElseThrow().status()).isEqualTo(ExtractionStatus.SUCCEEDED);
-        verify(pdfParser, never()).renderPages(any());
+        verify(pdfParser, never()).open(any());
     }
 
     @Test
     void process_pageFailure_isReportedAsWarning() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(List.of(new byte[]{1}, new byte[]{2}));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(2));
         when(extractor.extract(any(), eq(1), anyInt(), any()))
                 .thenThrow(new VisionFieldExtractor.PageExtractionException("bad json", null));
         when(extractor.extract(any(), eq(2), anyInt(), any()))
@@ -283,7 +318,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_allPagesFail_marksJobFailed() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(List.of(new byte[]{1}));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(1));
         when(extractor.extract(any(), anyInt(), anyInt(), any()))
                 .thenThrow(new VisionFieldExtractor.PageExtractionException("bad json", null));
         ExtractionService service = service(20);
@@ -299,7 +334,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_unreadableDocument_marksJobFailed() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenThrow(new IOException("corrupted"));
+        when(pdfParser.open(PDF)).thenThrow(new IOException("corrupted"));
         ExtractionService service = service(20);
         String jobId = service.submit("key", pdf(PDF), CONTEXT).jobId();
 
@@ -312,8 +347,44 @@ class ExtractionServiceTest {
     }
 
     @Test
+    void process_pageCannotBeRendered_marksJobUnreadableAndClosesTheDocument() throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2).failingRender(new IOException("broken page"));
+        when(pdfParser.open(PDF)).thenReturn(pages);
+        ExtractionService service = service(20);
+        String jobId = service.submit("key", pdf(PDF), CONTEXT).jobId();
+
+        scheduled.getFirst().run();
+
+        ExtractionJobResponse job = service.find(jobId).orElseThrow();
+        assertThat(job.status()).isEqualTo(ExtractionStatus.FAILED);
+        assertThat(job.error().code()).isEqualTo(ExtractionError.UNREADABLE_DOCUMENT);
+        assertThat(pages.isClosed()).isTrue();
+        verify(extractor, never()).extract(any(BufferedImage.class), anyInt(), anyInt(), any());
+    }
+
+    @Test
+    void process_eachPageRenderedJustBeforeItsExtraction() throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(3);
+        when(pdfParser.open(PDF)).thenReturn(pages);
+        List<Integer> renderedWhenCalled = new ArrayList<>();
+        when(extractor.extract(any(BufferedImage.class), anyInt(), anyInt(), any())).thenAnswer(invocation -> {
+            renderedWhenCalled.add(pages.renderedPages().size());
+            assertThat((BufferedImage) invocation.getArgument(0)).isSameAs(pages.image((int) invocation.getArgument(1) - 1));
+            return new PageExtraction(invocation.getArgument(1), null, Map.of(), Map.of(), List.of());
+        });
+        ExtractionService service = service(20);
+        service.submit("key", pdf(PDF), CONTEXT);
+
+        scheduled.getFirst().run();
+
+        // page n is rendered only when page n-1 has been extracted: never all pages up front
+        assertThat(renderedWhenCalled).containsExactly(1, 2, 3);
+        assertThat(pages.isClosed()).isTrue();
+    }
+
+    @Test
     void process_tooManyPages_analysesOnlyMaxPages() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(List.of(new byte[]{1}, new byte[]{2}, new byte[]{3}));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(3));
         when(extractor.extract(any(), anyInt(), anyInt(), any()))
                 .thenReturn(new PageExtraction(1, null, Map.of(), Map.of(), List.of()));
         ExtractionService service = service(2);
@@ -328,7 +399,8 @@ class ExtractionServiceTest {
 
     @Test
     void process_rendersOnlyTheAnalysedPages() throws IOException {
-        doReturn(new RenderedPages(renderedPages(2), 50)).when(pdfParser).renderPages(PDF, 2);
+        TestDocumentPages pages = TestDocumentPages.of(50);
+        when(pdfParser.open(PDF)).thenReturn(pages);
         when(extractor.extract(any(), anyInt(), anyInt(), any()))
                 .thenReturn(new PageExtraction(1, null, Map.of(), Map.of(), List.of()));
         ExtractionService service = service(2);
@@ -336,7 +408,8 @@ class ExtractionServiceTest {
 
         scheduled.getFirst().run();
 
-        verify(pdfParser, never()).renderPages(any());
+        assertThat(pages.renderedPages()).containsExactly(0, 1);
+        assertThat(pages.isClosed()).isTrue();
         verify(extractor, times(2)).extract(any(), anyInt(), eq(50), any());
         assertThat(service.find(jobId).orElseThrow().result().warnings())
                 .contains("Only the first 2 of 50 pages were analysed");
@@ -346,14 +419,6 @@ class ExtractionServiceTest {
 
     private static final ExtractionContext IV_CONTEXT = new ExtractionContext("sumex-invoice", "D_0031", "de",
             Map.of(), List.of("balance.amount", "esr.iban", "services"), null);
-
-    private static List<byte[]> renderedPages(int count) {
-        List<byte[]> pages = new ArrayList<>();
-        for (int i = 1; i <= count; i++) {
-            pages.add(new byte[]{(byte) i});
-        }
-        return pages;
-    }
 
     private static ClassifiedPage classified(int page, DocumentRole role, DocumentType type, String formId) {
         return new ClassifiedPage(new PageClassification(page, role, type, formId, 0.9, null), null, null, false);
@@ -367,7 +432,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_ivDossier_extractsOnlyTheMainDocument_inOneCall() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(4));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(4));
         when(classifier.classify(any(), anyInt(), any(), any())).thenAnswer(invocation -> {
             int page = invocation.<PageImage>getArgument(0).page();
             return page <= 2
@@ -389,14 +454,14 @@ class ExtractionServiceTest {
         assertThat(job.result().warnings()).containsExactly("Pages 1, 2: box of 909.05 left unclear");
         verify(extractor).extract(argThat(images -> images.stream().map(PageImage::page).toList()
                 .equals(List.of(1, 2))), eq(4), any(), eq(true));
-        verify(extractor, never()).extract(any(byte[].class), anyInt(), anyInt(), any());
+        verify(extractor, never()).extract(any(BufferedImage.class), anyInt(), anyInt(), any());
         verify(classifier).classify(argThat(image -> image.page() == 2), eq(4), any(),
                 argThat(known -> known.size() == 1 && known.iterator().next().page() == 1));
     }
 
     @Test
     void process_pageHints_areNotClassifiedAgain() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(3));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(3));
         when(classifier.classify(any(), anyInt(), any(), any()))
                 .thenReturn(classified(3, DocumentRole.OTHER, null, null));
         when(extractor.extract(any(), anyInt(), any(), anyBoolean()))
@@ -418,7 +483,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_mainDocumentLargerThanTheLimit_isSentInBatches() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(3));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(3));
         when(classifier.classify(any(), anyInt(), any(), any())).thenAnswer(invocation -> classified(
                 invocation.<PageImage>getArgument(0).page(), DocumentRole.MAIN, DocumentType.INVOICE, null));
         when(extractor.extract(argThat(images -> images != null && images.size() == 2), anyInt(), any(),
@@ -436,7 +501,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_classificationFailure_pageIsTreatedAsMainDocument() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(2));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(2));
         when(classifier.classify(argThat(image -> image != null && image.page() == 1), anyInt(), any(), any()))
                 .thenReturn(classified(1, DocumentRole.MAIN, DocumentType.FORM, null));
         when(classifier.classify(argThat(image -> image != null && image.page() == 2), anyInt(), any(), any()))
@@ -453,7 +518,7 @@ class ExtractionServiceTest {
 
     @Test
     void process_extractionOfMainDocumentFails_marksJobFailed() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(1));
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(1));
         when(classifier.classify(any(), anyInt(), any(), any()))
                 .thenReturn(classified(1, DocumentRole.MAIN, DocumentType.FORM, null));
         when(extractor.extract(any(), anyInt(), any(), anyBoolean()))
@@ -467,8 +532,8 @@ class ExtractionServiceTest {
 
     @Test
     void process_profileWithoutClassification_doesNotClassify() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(1));
-        when(extractor.extract(any(byte[].class), anyInt(), anyInt(), any()))
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(1));
+        when(extractor.extract(any(BufferedImage.class), anyInt(), anyInt(), any()))
                 .thenReturn(new PageExtraction(1, null, Map.of(), Map.of(), List.of()));
 
         ExtractionJobResponse job = run(service(20), CONTEXT);
@@ -480,18 +545,6 @@ class ExtractionServiceTest {
     @Test
     void constructor_rejectsInvalidImageLimit() {
         assertThatThrownBy(() -> classifyingService(20, 0)).isInstanceOf(IllegalArgumentException.class);
-    }
-
-    @Test
-    void detectMimeType_recognizesSignatures() {
-        assertThat(ExtractionService.detectMimeType("\n\n%PDF-1.4".getBytes(StandardCharsets.US_ASCII)))
-                .isEqualTo("application/pdf");
-        assertThat(ExtractionService.detectMimeType(PNG)).isEqualTo("image/png");
-        assertThat(ExtractionService.detectMimeType(new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, 0}))
-                .isEqualTo("image/jpeg");
-        assertThat(ExtractionService.detectMimeType("GIF89a".getBytes(StandardCharsets.US_ASCII))).isEqualTo("image/gif");
-        assertThat(ExtractionService.detectMimeType("BM..".getBytes(StandardCharsets.US_ASCII))).isEqualTo("image/bmp");
-        assertThat(ExtractionService.detectMimeType("%PD".getBytes(StandardCharsets.US_ASCII))).isNull();
     }
 
     private static final ExtractionContext CIVIL_STATUS_CONTEXT = new ExtractionContext("gaime-civil-status", null,
@@ -525,8 +578,8 @@ class ExtractionServiceTest {
      */
     @Test
     void process_perPageProfile_returnsEachPageWithoutMerging() throws IOException {
-        when(pdfParser.renderPages(PDF)).thenReturn(renderedPages(3));
-        when(extractor.extract(any(byte[].class), anyInt(), eq(3), any())).thenAnswer(invocation -> {
+        when(pdfParser.open(PDF)).thenReturn(TestDocumentPages.of(3));
+        when(extractor.extract(any(BufferedImage.class), anyInt(), eq(3), any())).thenAnswer(invocation -> {
             int page = invocation.getArgument(1);
             if (page == 3) {
                 throw new VisionFieldExtractor.PageExtractionException("bad", null);
@@ -549,7 +602,7 @@ class ExtractionServiceTest {
                 "'pageHints' ignored: profile 'gaime-civil-status' extracts each page on its own",
                 "Page 3 could not be analysed by the extraction service",
                 "Page 2: faint mark");
-        verify(extractor, times(3)).extract(any(byte[].class), anyInt(), eq(3), any());
+        verify(extractor, times(3)).extract(any(BufferedImage.class), anyInt(), eq(3), any());
         verifyNoInteractions(classifier);
     }
 }

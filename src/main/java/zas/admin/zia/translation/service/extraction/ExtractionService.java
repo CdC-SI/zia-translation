@@ -8,11 +8,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.unit.DataSize;
 import org.springframework.web.multipart.MultipartFile;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
+import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
-import zas.admin.zia.translation.service.parser.RenderedPages;
+import zas.admin.zia.translation.service.parser.DocumentParserResolver;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
@@ -31,16 +33,14 @@ public class ExtractionService {
     private static final Logger log = LoggerFactory.getLogger(ExtractionService.class);
 
     static final int MAX_IDEMPOTENCY_KEY_LENGTH = 128;
-    static final String PDF_MIME_TYPE = "application/pdf";
-    private static final byte[] PDF_HEADER = "%PDF-".getBytes(StandardCharsets.US_ASCII);
-    private static final int PDF_HEADER_SEARCH_LIMIT = 1024;
 
     private final ExtractionJobStore jobStore;
     private final ExtractionRequestResolver requestResolver;
     private final VisionFieldExtractor fieldExtractor;
     private final PageClassifier pageClassifier;
-    private final List<DocumentParser> parsers;
+    private final DocumentParserResolver parserResolver;
     private final Executor executor;
+    private final DocumentMemoryBudget memoryBudget;
     private final long maxFileSizeBytes;
     private final int maxPages;
     private final int maxImagesPerCall;
@@ -52,6 +52,7 @@ public class ExtractionService {
             PageClassifier pageClassifier,
             List<DocumentParser> parsers,
             @Qualifier("translationTaskExecutor") Executor executor,
+            DocumentMemoryBudget memoryBudget,
             @Value("${zia.translation.pdf.max-file-size}") DataSize maxFileSize,
             @Value("${zia.extraction.max-pages:20}") int maxPages,
             @Value("${zia.extraction.max-images-per-call:4}") int maxImagesPerCall) {
@@ -62,8 +63,9 @@ public class ExtractionService {
         this.requestResolver = requestResolver;
         this.fieldExtractor = fieldExtractor;
         this.pageClassifier = pageClassifier;
-        this.parsers = List.copyOf(parsers);
+        this.parserResolver = new DocumentParserResolver(parsers);
         this.executor = executor;
+        this.memoryBudget = memoryBudget;
         this.maxFileSizeBytes = maxFileSize.toBytes();
         this.maxPages = maxPages;
         this.maxImagesPerCall = maxImagesPerCall;
@@ -81,12 +83,12 @@ public class ExtractionService {
         validateIdempotencyKey(idempotencyKey);
         ExtractionRequest request = requestResolver.resolve(context);
         byte[] document = readDocument(file);
-        DocumentParser parser = selectParser(document, file.getContentType());
+        DocumentParser parser = parserResolver.resolve(document);
 
         ExtractionJobStore.Submission submission;
         try {
-            submission = jobStore.submit(idempotencyKey, created -> executor.execute(() ->
-                    process(created.jobId(), document, parser, request)));
+            // only a new job reserves memory: a resubmission of a known key returns the existing job
+            submission = jobStore.submit(idempotencyKey, created -> admit(created, document, parser, request));
         } catch (RejectedExecutionException ex) {
             throw new ExtractionCapacityExceededException("Too many extractions in progress, retry later.", ex);
         }
@@ -99,6 +101,30 @@ public class ExtractionService {
                 job.jobId(), sanitize(request.documentId()), request.profile(),
                 request.fields().size(), request.collections().size());
         return ExtractionJobResponse.of(job);
+    }
+
+    /**
+     * Queues the processing of a new job, its document counted in the shared {@link DocumentMemoryBudget} until the
+     * job ends. Throws (the job store then forgets the job) when the budget or the executor is full.
+     */
+    private void admit(ExtractionJob job, byte[] document, DocumentParser parser, ExtractionRequest request) {
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(document.length).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected extraction of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), document.length);
+            return new ExtractionCapacityExceededException("Too many documents waiting, retry later.");
+        });
+        try {
+            executor.execute(() -> {
+                try {
+                    process(job.jobId(), document, parser, request);
+                } finally {
+                    reservation.release();
+                }
+            });
+        } catch (RuntimeException ex) {
+            reservation.release();
+            throw ex;
+        }
     }
 
     public Optional<ExtractionJobResponse> find(String jobId) {
@@ -123,20 +149,34 @@ public class ExtractionService {
     }
 
     private ExtractionResponse extract(byte[] document, DocumentParser parser, ExtractionRequest request) {
+        DocumentPages pages = openPages(document, parser);
+        try {
+            return extract(pages, request);
+        } finally {
+            closeQuietly(pages);
+        }
+    }
+
+    private ExtractionResponse extract(DocumentPages pages, ExtractionRequest request) {
         List<String> warnings = new ArrayList<>(request.warnings());
-        RenderedPages rendered = renderPages(document, parser, warnings);
-        List<byte[]> pages = rendered.pages();
-        int pageCount = rendered.pageCount();
+        int pageCount = pages.pageCount();
+        int analysed = Math.clamp(maxPages, 0, pageCount);
+        if (analysed == 0) {
+            throw new UnreadableDocumentException("The document has no page.", null);
+        }
+        if (pageCount > analysed) {
+            warnings.add("Only the first %d of %d pages were analysed".formatted(analysed, pageCount));
+        }
         if (request.classifiesPages()) {
-            return extractMainDocument(pages, pageCount, request, warnings);
+            return extractMainDocument(pages, analysed, pageCount, request, warnings);
         }
 
-        List<PageExtraction> extractions = new ArrayList<>(pages.size());
+        List<PageExtraction> extractions = new ArrayList<>(analysed);
         RuntimeException lastFailure = null;
-        for (int index = 0; index < pages.size(); index++) {
-            int page = index + 1;
+        for (int page = 1; page <= analysed; page++) {
+            BufferedImage image = render(pages, page);   // outside the try: an unreadable page fails the job
             try {
-                extractions.add(fieldExtractor.extract(pages.get(index), page, pageCount, request));
+                extractions.add(fieldExtractor.extract(image, page, pageCount, request));
             } catch (RuntimeException ex) {
                 log.warn("Extraction of page {} failed", page, ex);
                 warnings.add("Page %d could not be analysed by the extraction service".formatted(page));
@@ -206,31 +246,37 @@ public class ExtractionService {
         return simplified;
     }
 
-    /** Renders the analysed pages, with a warning when the document has more pages than analysed. */
-    private RenderedPages renderPages(byte[] document, DocumentParser parser, List<String> warnings) {
-        RenderedPages rendered;
+    private static DocumentPages openPages(byte[] document, DocumentParser parser) {
         try {
-            rendered = parser.renderPages(document, maxPages);
+            return parser.open(document);
         } catch (IOException | RuntimeException ex) {
             throw new UnreadableDocumentException("The document cannot be read.", ex);
         }
-        if (rendered.pages().isEmpty()) {
-            throw new UnreadableDocumentException("The document has no page.", null);
+    }
+
+    /** Renders one page (from 1) on demand: pages are not kept in memory between the classification and extraction. */
+    private static BufferedImage render(DocumentPages pages, int page) {
+        try {
+            return pages.render(page - 1);
+        } catch (IOException | RuntimeException ex) {
+            throw new UnreadableDocumentException("The document cannot be read.", ex);
         }
-        if (rendered.pageCount() > rendered.pages().size()) {
-            warnings.add("Only the first %d of %d pages were analysed"
-                    .formatted(rendered.pages().size(), rendered.pageCount()));
+    }
+
+    private static void closeQuietly(DocumentPages pages) {
+        try {
+            pages.close();
+        } catch (IOException ex) {
+            log.warn("Unable to close the document", ex);
         }
-        return rendered;
     }
 
     /**
      * Classifies the pages (hints of the client, then the vision model for the other pages) and extracts the values
      * from the main document only, its pages being sent together.
      */
-    private ExtractionResponse extractMainDocument(List<byte[]> images, int pageCount, ExtractionRequest request,
-                                                   List<String> warnings) {
-        int analysed = images.size();
+    private ExtractionResponse extractMainDocument(DocumentPages pages, int analysed, int pageCount,
+                                                   ExtractionRequest request, List<String> warnings) {
         Map<Integer, PageClassification> hints = new TreeMap<>();
         for (PageClassification hint : request.pageHints()) {
             if (hint.page() <= analysed) {
@@ -248,9 +294,9 @@ public class ExtractionService {
             }
             int current = page;
             List<PageClassification> context = known.values().stream().filter(p -> p.page() != current).toList();
+            PageImage image = new PageImage(page, render(pages, page));
             try {
-                ClassifiedPage result = pageClassifier.classify(
-                        new PageImage(page, images.get(page - 1)), pageCount, request, context);
+                ClassifiedPage result = pageClassifier.classify(image, pageCount, request, context);
                 classified.put(page, result);
                 known.put(page, result.classification());
             } catch (RuntimeException ex) {
@@ -271,7 +317,7 @@ public class ExtractionService {
         for (int from = 0; from < toExtract.size(); from += maxImagesPerCall) {
             List<Integer> batch = toExtract.subList(from, Math.min(from + maxImagesPerCall, toExtract.size()));
             List<PageImage> batchImages = batch.stream()
-                    .map(page -> new PageImage(page, images.get(page - 1)))
+                    .map(page -> new PageImage(page, render(pages, page)))
                     .toList();
             try {
                 extractions.add(fieldExtractor.extract(batchImages, pageCount, request, true));
@@ -315,64 +361,6 @@ public class ExtractionService {
         return file.getBytes();
     }
 
-    /**
-     * Selects the parser from the content of the document (PDF, PNG, JPEG, GIF or BMP signature) or, when the
-     * content is not recognized, from its declared content type.
-     */
-    DocumentParser selectParser(byte[] document, String declaredContentType) {
-        String mimeType = detectMimeType(document);
-        if (mimeType == null && declaredContentType != null && !PDF_MIME_TYPE.equals(declaredContentType)) {
-            mimeType = declaredContentType;
-        }
-        String resolved = mimeType;
-        return parsers.stream()
-                .filter(parser -> resolved != null && parser.supportedMimeTypes().contains(resolved))
-                .findFirst()
-                .orElseThrow(() -> new InvalidDocumentException(
-                        "Unsupported document type: only PDF and images (PNG, JPEG, GIF, BMP) are accepted."));
-    }
-
-    static String detectMimeType(byte[] bytes) {
-        if (hasPdfHeader(bytes)) {
-            return PDF_MIME_TYPE;
-        }
-        if (startsWith(bytes, 0, new byte[]{(byte) 0x89, 'P', 'N', 'G'})) {
-            return "image/png";
-        }
-        if (startsWith(bytes, 0, new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF})) {
-            return "image/jpeg";
-        }
-        if (startsWith(bytes, 0, "GIF8".getBytes(StandardCharsets.US_ASCII))) {
-            return "image/gif";
-        }
-        if (startsWith(bytes, 0, "BM".getBytes(StandardCharsets.US_ASCII))) {
-            return "image/bmp";
-        }
-        return null;
-    }
-
-    static boolean hasPdfHeader(byte[] bytes) {
-        int limit = Math.min(bytes.length, PDF_HEADER_SEARCH_LIMIT) - PDF_HEADER.length;
-        for (int offset = 0; offset <= limit; offset++) {
-            if (startsWith(bytes, offset, PDF_HEADER)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean startsWith(byte[] bytes, int offset, byte[] prefix) {
-        if (bytes.length < offset + prefix.length) {
-            return false;
-        }
-        for (int i = 0; i < prefix.length; i++) {
-            if (bytes[offset + i] != prefix[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static String sanitize(String value) {
         return value == null ? null : value.replace("\r", "\\r").replace("\n", "\\n");
     }
@@ -384,6 +372,10 @@ public class ExtractionService {
     }
 
     public static final class ExtractionCapacityExceededException extends RuntimeException {
+        public ExtractionCapacityExceededException(String message) {
+            super(message);
+        }
+
         public ExtractionCapacityExceededException(String message, Throwable cause) {
             super(message, cause);
         }
