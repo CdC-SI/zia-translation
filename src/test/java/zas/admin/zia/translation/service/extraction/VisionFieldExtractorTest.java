@@ -65,6 +65,36 @@ class VisionFieldExtractorTest {
     }
 
     @Test
+    void parse_confidenceLabels_areConvertedThenCapped() {
+        String answer = """
+                {"fields": {
+                   "biller.gln": {"value": "7601000152916", "evidence": "GLN 7601000152916", "confidence": "high"},
+                   "invoice.date": {"value": "12.03.2024", "evidence": "Datum: 01.01.2020", "confidence": "high"},
+                   "patient.sex": {"value": "female", "evidence": "Frau", "confidence": "medium"}
+                 },
+                 "collections": {"services": [
+                   {"code": {"value": "1001", "evidence": "1001", "confidence": "low"},
+                    "amount": {"value": "120", "evidence": "120.-", "confidence": "unsure"}}
+                 ]}}""";
+
+        PageExtraction page = extractor.parse(answer, 1, REQUEST);
+
+        assertThat(page.fields().get("biller.gln").confidence()).isEqualTo(0.9);
+        assertThat(page.fields().get("invoice.date").confidence()).isEqualTo(0.5);
+        assertThat(page.fields().get("patient.sex").confidence()).isEqualTo(0.6);
+        assertThat(page.collections().get("services").getFirst().get("code").confidence()).isEqualTo(0.3);
+        assertThat(page.collections().get("services").getFirst().get("amount").confidence()).isEqualTo(0.0);
+    }
+
+    @Test
+    void detailedSystemPrompt_definesConfidenceLabels() {
+        assertThat(VisionFieldExtractor.DETAILED_SYSTEM_PROMPT)
+                .contains("\"confidence\" to \"low\"")
+                .contains("exactly the one printed: " + ConfidenceLevel.DEFINITIONS + ".\n- \"page\"")
+                .doesNotContain("between 0 and 1");
+    }
+
+    @Test
     void parse_invalidValues_areDroppedWithWarning() {
         String answer = """
                 {"fields": {"invoice.date": {"value": "sometime", "evidence": "sometime", "confidence": 0.9},
