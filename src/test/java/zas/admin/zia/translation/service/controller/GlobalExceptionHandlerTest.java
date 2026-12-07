@@ -35,6 +35,15 @@ class GlobalExceptionHandlerTest {
     }
 
     @Test
+    void maxUploadSize_onOcr_returns413() {
+        MockHttpServletRequest request = new MockHttpServletRequest("POST", "/zia-trad/api/v1/ocr-jobs");
+
+        var response = handler.handleMaxUploadSize(new MaxUploadSizeExceededException(1), request);
+
+        assertThat(response.getStatusCode().value()).isEqualTo(413);
+    }
+
+    @Test
     void translationProcessing_returns422AndLogsTheCause(CapturedOutput output) {
         var cause = new IncompleteGenerationException("The model reached the max-tokens cap");
 
