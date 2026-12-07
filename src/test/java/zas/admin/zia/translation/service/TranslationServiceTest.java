@@ -852,7 +852,9 @@ class TranslationServiceTest {
                     .delayElements(java.time.Duration.ofMillis(20))
                     .doOnSubscribe(ignored ->
                             maxActiveStreams.accumulateAndGet(activeStreams.incrementAndGet(), Math::max))
-                    .doFinally(ignored -> activeStreams.decrementAndGet());
+                    // before the signal reaches concatMap (doFinally runs after it, racing the next page's subscription)
+                    .doOnTerminate(activeStreams::decrementAndGet)
+                    .doOnCancel(activeStreams::decrementAndGet);
         });
 
         List<Integer> pageOfEachEvent = parallelService("single", 4)
