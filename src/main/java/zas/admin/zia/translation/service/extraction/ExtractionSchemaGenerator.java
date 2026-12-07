@@ -12,6 +12,8 @@ import java.util.List;
  * The schema is compatible with the strict mode of the OpenAI API (and the guided decoding of vLLM): every object
  * lists all its properties as {@code required} and forbids additional properties. A value that is not found must
  * be {@code null}. No {@code format}/{@code pattern} constraint is used, the values are normalized by the service.
+ * {@code confidence} is a label ({@link ConfidenceLevel}), not a number: a bare number lets guided decoding emit the
+ * full decimal expansion of a binary float (hundreds of characters per field), exhausting the completion budget.
  * <p>
  * By default, each field is {@code {value, evidence, confidence[, page]}} ({@code page}: the page of the file the
  * value is read on, included only when several pages are sent in the call), with {@code documentType} and
@@ -96,10 +98,7 @@ final class ExtractionSchemaGenerator {
         ObjectNode properties = NODES.objectNode();
         properties.set(VALUE, valueSchema(field));
         properties.set(EVIDENCE, nullableString("Text exactly as printed in the document, null if not found"));
-        ObjectNode confidence = NODES.objectNode();
-        confidence.put("type", "number");
-        confidence.put("description", "Confidence between 0 and 1");
-        properties.set(CONFIDENCE, confidence);
+        properties.set(CONFIDENCE, ConfidenceLevel.schema("the value"));
         if (withPage) {
             ObjectNode page = NODES.objectNode();
             page.putArray("type").add("integer").add("null");
