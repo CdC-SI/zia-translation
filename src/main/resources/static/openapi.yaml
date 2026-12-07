@@ -436,6 +436,98 @@ paths:
         '404':
           description: Unknown profile
 
+  /ocr-jobs:
+    servers:
+      - url: /api/v1
+        description: OCR API base path
+    post:
+      summary: Submit the full-text OCR of the pages of a document (async, vision model, Markdown per page)
+      operationId: submitOcrJob
+      description: >
+        Reads the full text of the pages of a document (PDF or image) with the internal vision model, one call per
+        page, as Markdown (same prompt and preprocessing as the OCR of the translation). Used by `zia-mcp` for the
+        scanned pages of Gaime documents. Without `pages`, every page is read. Pages outside the document are ignored
+        with a warning; at most `zia.ocr.max-pages` (default 20) pages are read, the first requested ones, with a
+        warning. A page that cannot be read is listed in `failedPages` without failing the job. Jobs are kept
+        `zia.ocr.job-ttl` (default 1h) after their completion; their content is never logged.
+      parameters:
+        - in: query
+          name: pages
+          required: false
+          description: Pages to read (1-based), repeatable (`pages=1&pages=3`) or comma-separated
+          schema:
+            type: array
+            items:
+              type: integer
+              minimum: 1
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: The document (PDF, PNG, JPEG, GIF or BMP)
+      responses:
+        '202':
+          description: Job created
+          headers:
+            Location:
+              description: URL of the job, relative to the submission URL (`ocr-jobs/{jobId}`)
+              schema:
+                type: string
+            Retry-After:
+              description: Seconds to wait before polling the job
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OcrJob'
+        '400':
+          description: >
+            Missing `file`, unsupported document type, unreadable document, document without page or no requested
+            page in the document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Document too large
+        '429':
+          description: Too many OCR jobs in progress (retry after `Retry-After` seconds)
+
+  /ocr-jobs/{jobId}:
+    servers:
+      - url: /api/v1
+        description: OCR API base path
+    get:
+      summary: Status of an OCR job and the pages read so far
+      operationId: getOcrJob
+      parameters:
+        - in: path
+          name: jobId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Status of the job; `Retry-After` is set while it is `PENDING` or `RUNNING`
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OcrJob'
+        '404':
+          description: Unknown or expired job
+
 components:
   schemas:
     TranslationStrategy:
@@ -773,3 +865,58 @@ components:
                 type: array
                 items:
                   $ref: '#/components/schemas/FieldDefinition'
+
+    OcrJob:
+      type: object
+      required: [jobId, status, submittedAt, pageCount, requestedPages, pages, failedPages, warnings]
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [PENDING, RUNNING, SUCCEEDED, FAILED]
+        submittedAt:
+          type: string
+          format: date-time
+        pageCount:
+          type: integer
+          description: Number of pages of the document
+        requestedPages:
+          type: array
+          description: Pages that are read (1-based, sorted), after removal of the pages outside the document
+          items:
+            type: integer
+        pages:
+          type: array
+          description: Pages read so far, in page order; grows while the job is `RUNNING`
+          items:
+            $ref: '#/components/schemas/OcrPage'
+        failedPages:
+          type: array
+          description: Requested pages that could not be read
+          items:
+            type: integer
+        warnings:
+          type: array
+          items:
+            type: string
+        error:
+          type: object
+          description: Set when the job is `FAILED`
+          properties:
+            code:
+              type: string
+              enum: [UNREADABLE_DOCUMENT, OCR_FAILED, INTERNAL_ERROR]
+            message:
+              type: string
+
+    OcrPage:
+      type: object
+      required: [page, markdown]
+      properties:
+        page:
+          type: integer
+          minimum: 1
+        markdown:
+          type: string
+          description: Text of the page, as Markdown

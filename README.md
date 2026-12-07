@@ -46,6 +46,10 @@ les mêmes clés fixes : `civil_status_detected` (la page est-elle l'attestation
 (`box_*`). Le service ne calcule **pas** le statut civil final : c'est l'appelant qui le fait. Voir la section
 « Implémentation actuelle » de `specifications/gaime-civil-status/spec.md`.
 
+### OCR du texte intégral (`/api/v1`)
+
+`POST /ocr-jobs` puis `GET /ocr-jobs/{jobId}` : texte Markdown des pages d'un document, page par page (voir §3).
+
 ## 2. Flux d'une extraction de données
 
 ```
@@ -246,3 +250,29 @@ répond `404`.
 | `zia.extraction.confidence.no-evidence-cap` / `unmatched-evidence-cap` | 0.3 / 0.5 | Plafonds de confiance |
 | `zia.extraction.profiles-location` | — | Répertoire de profils supplémentaires (`file:/config/extraction-profiles/`) |
 | `zia.extraction.job-ttl` / `cleanup-interval` / `retry-after` | 24h / 10m / 5 | Cycle de vie des jobs et polling |
+
+## 3. OCR du texte intégral (`/api/v1/ocr-jobs`)
+
+Lecture du texte complet des pages d'un document (PDF ou image) par le modèle vision, en Markdown, page par page.
+Le client principal est `zia-mcp` (outil `read_insured_document`), via l'`OcrClient` de `jweb-translation-starter`,
+pour les pages scannées des documents Gaime. Même accès que le reste du service (`zia.security.translator-groups`).
+
+| Route | Description |
+|---|---|
+| `POST /ocr-jobs` | Soumission asynchrone : partie `file` et paramètre optionnel `pages` (numéros de page, base 1, répétable). Répond `202` avec `Location: ocr-jobs/{jobId}` et `Retry-After`. |
+| `GET /ocr-jobs/{jobId}` | Statut du job, pages déjà lues (`pages`, qui grandit pendant `RUNNING`), pages en échec (`failedPages`), avertissements et erreur. `Retry-After` tant que le job n'est pas terminé ; `404` si inconnu ou expiré. |
+
+- Sans `pages`, toutes les pages sont lues ; les pages hors du document sont ignorées avec un avertissement, et au
+  plus `zia.ocr.max-pages` pages sont lues (les premières demandées, avec un avertissement).
+- Chaque page est lue par un appel au modèle vision (même prompt et même prétraitement que l'OCR de la traduction).
+  Une page en échec est ajoutée à `failedPages` sans faire échouer le job, qui passe à `SUCCEEDED` dès qu'une page
+  est lue. Sinon `FAILED` avec `{code, message}` : `UNREADABLE_DOCUMENT`, `OCR_FAILED` ou `INTERNAL_ERROR`.
+- Erreurs à la soumission : `400` (fichier absent, type non supporté, document illisible ou sans page, aucune page
+  demandée dans le document), `413` (fichier trop grand, `zia.translation.pdf.max-file-size`), `429` (exécuteur
+  saturé, `Retry-After: 30`).
+- Les jobs sont gardés en mémoire (une instance) et le contenu n'est jamais journalisé.
+
+| Propriété | Défaut | Rôle |
+|---|---|---|
+| `zia.ocr.max-pages` | 20 | Pages lues au maximum par job |
+| `zia.ocr.job-ttl` / `cleanup-interval` / `retry-after` | 1h / 10m / 2 | Cycle de vie des jobs et polling |

@@ -35,6 +35,15 @@ class ImageDocumentParserTest {
     }
 
     @Test
+    void pageCountAndSelectedPages_useTheSingleImagePage() throws IOException {
+        byte[] pngBytes = createImageBytes("png", 32, 16);
+
+        assertThat(parser.pageCount(pngBytes)).isEqualTo(1);
+        assertThat(parser.renderSelectedPages(pngBytes, java.util.List.of(1)))
+                .singleElement().isEqualTo(parser.renderPages(pngBytes).getFirst());
+    }
+
+    @Test
     void renderPages_validJpeg_convertsToPng() throws IOException {
         byte[] jpegBytes = createImageBytes("jpeg", 32, 16);
 

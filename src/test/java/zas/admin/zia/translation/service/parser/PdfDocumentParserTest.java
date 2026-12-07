@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PdfDocumentParserTest {
 
@@ -59,6 +60,33 @@ class PdfDocumentParserTest {
         assertThat(pageBytes[1]).isEqualTo((byte) 0x50); // 'P'
         assertThat(pageBytes[2]).isEqualTo((byte) 0x4E); // 'N'
         assertThat(pageBytes[3]).isEqualTo((byte) 0x47); // 'G'
+    }
+
+    @Test
+    void pageCount_returnsTheNumberOfPages() throws IOException {
+        assertThat(parser.pageCount(createMinimalPdf(3))).isEqualTo(3);
+    }
+
+    @Test
+    void renderSelectedPages_rendersTheGivenPagesInOrder() throws IOException {
+        byte[] pdfBytes = createMinimalPdf(4);
+
+        List<byte[]> pages = parser.renderSelectedPages(pdfBytes, List.of(4, 2));
+
+        assertThat(pages).hasSize(2);
+        assertThat(pages.get(0)).isEqualTo(parser.renderPages(pdfBytes).get(3));
+        assertThat(pages.get(1)).isEqualTo(parser.renderPages(pdfBytes).get(1));
+    }
+
+    @Test
+    void renderSelectedPages_pageOutsideTheDocument_throws() throws IOException {
+        byte[] pdfBytes = createMinimalPdf(2);
+
+        assertThatThrownBy(() -> parser.renderSelectedPages(pdfBytes, List.of(3)))
+                .isInstanceOf(IOException.class)
+                .hasMessage("Page 3 does not exist (2 pages)");
+        assertThatThrownBy(() -> parser.renderSelectedPages(pdfBytes, List.of(0)))
+                .isInstanceOf(IOException.class);
     }
 
     @Test

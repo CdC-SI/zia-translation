@@ -32,16 +32,43 @@ class PdfDocumentParser implements DocumentParser {
             int toRender = Math.clamp(maxPages, 0, pageCount);
             List<byte[]> pages = new ArrayList<>(toRender);
             for (int i = 0; i < toRender; i++) {
-                BufferedImage image = renderer.renderImageWithDPI(i, RENDER_DPI);
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                boolean written = ImageIO.write(image, "png", out);
-                if (!written) {
-                    throw new IOException("No suitable ImageIO writer found for PNG rendering on page " + (i + 1));
-                }
-                pages.add(out.toByteArray());
+                pages.add(render(renderer, i));
             }
             return new RenderedPages(pages, pageCount);
         }
+    }
+
+    @Override
+    public int pageCount(byte[] documentBytes) throws IOException {
+        try (PDDocument document = Loader.loadPDF(documentBytes)) {
+            return document.getNumberOfPages();
+        }
+    }
+
+    @Override
+    public List<byte[]> renderSelectedPages(byte[] documentBytes, List<Integer> pageNumbers) throws IOException {
+        try (PDDocument document = Loader.loadPDF(documentBytes)) {
+            PDFRenderer renderer = new PDFRenderer(document);
+            int pageCount = document.getNumberOfPages();
+            List<byte[]> pages = new ArrayList<>(pageNumbers.size());
+            for (int page : pageNumbers) {
+                if (page < 1 || page > pageCount) {
+                    throw new IOException("Page " + page + " does not exist (" + pageCount + " pages)");
+                }
+                pages.add(render(renderer, page - 1));
+            }
+            return pages;
+        }
+    }
+
+    private static byte[] render(PDFRenderer renderer, int index) throws IOException {
+        BufferedImage image = renderer.renderImageWithDPI(index, RENDER_DPI);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean written = ImageIO.write(image, "png", out);
+        if (!written) {
+            throw new IOException("No suitable ImageIO writer found for PNG rendering on page " + (index + 1));
+        }
+        return out.toByteArray();
     }
 
     @Override

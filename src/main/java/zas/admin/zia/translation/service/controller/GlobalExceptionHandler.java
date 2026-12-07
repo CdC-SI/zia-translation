@@ -62,8 +62,9 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     ResponseEntity<ErrorResponse> handleMaxUploadSize(MaxUploadSizeExceededException ex, HttpServletRequest request) {
-        // the extraction API answers 413; the multipart limit is hit before the handler is resolved
-        HttpStatus status = request.getRequestURI().contains(ExtractionController.BASE_PATH)
+        // the extraction and OCR APIs answer 413; the multipart limit is hit before the handler is resolved
+        String uri = request.getRequestURI();
+        HttpStatus status = uri.contains(ExtractionController.BASE_PATH) || uri.contains(OcrController.BASE_PATH)
                 ? HttpStatus.CONTENT_TOO_LARGE
                 : HttpStatus.BAD_REQUEST;
         return buildResponse(status, "File size exceeds the maximum allowed limit.");

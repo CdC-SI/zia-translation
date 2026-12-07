@@ -34,6 +34,25 @@ public interface DocumentParser {
     List<String> supportedMimeTypes();
 
     /**
+     * Returns the page count of the document.
+     *
+     * @throws IOException if the document cannot be parsed
+     */
+    default int pageCount(byte[] documentBytes) throws IOException {
+        return extractPageLayouts(documentBytes).size();
+    }
+
+    /**
+     * Renders the given pages (1-based, each between 1 and the page count) as PNG images, in the given order.
+     *
+     * @throws IOException if the document cannot be parsed
+     */
+    default List<byte[]> renderSelectedPages(byte[] documentBytes, List<Integer> pageNumbers) throws IOException {
+        List<byte[]> pages = renderPages(documentBytes);
+        return pageNumbers.stream().map(page -> pages.get(page - 1)).toList();
+    }
+
+    /**
      * Extracts the page dimensions from the document.
      *
      * @param documentBytes raw bytes of the source document
