@@ -1,18 +1,19 @@
 package zas.admin.zia.translation.service.glossary;
 
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.support.ToolCallbacks;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.core.io.ClassPathResource;
+
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
-
-import java.util.List;
-import java.util.Map;
-
-import static org.assertj.core.api.Assertions.*;
 
 class AcronymLookupToolTest {
 
@@ -94,10 +95,10 @@ class AcronymLookupToolTest {
     }
 
     @Test
-    void lookupAcronyms_differentLanguages_hasNoNote() {
+    void lookupAcronyms_differentLanguages_notesOnlyTheAcronymsNotFound() {
         assertThat(tool.lookupAcronyms(List.of("AHV", "XYZ"), "DE", context("fr")))
                 .extracting(AcronymLookupTool.AcronymLookupResult::note)
-                .containsOnlyNulls();
+                .containsExactly(null, AcronymLookupTool.NOT_FOUND);
     }
 
     @Test
