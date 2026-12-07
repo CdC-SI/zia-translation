@@ -5,6 +5,7 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.content.Media;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import zas.admin.zia.translation.service.ContentLogging;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
 import java.util.ArrayList;
@@ -32,17 +33,30 @@ public class OcrExtractionService {
     public List<String> extractText(List<byte[]> pageImages) {
         List<String> extracted = new ArrayList<>(pageImages.size());
         for (byte[] imageBytes : pageImages) {
-            Media media = imagePreprocessor.toMedia(imageBytes);
-            UserMessage message = UserMessage.builder()
-                    .text(OCR_PROMPT)
-                    .media(media)
-                    .build();
-            String text = visionClient.prompt()
-                    .messages(message)
-                    .call()
-                    .content();
-            extracted.add(text != null ? text : "");
+            extracted.add(read(imageBytes, false));
         }
         return extracted;
+    }
+
+    /**
+     * Reads the text of one page; the answer is never logged, even by the diagnostic advisors (documents of insured
+     * persons).
+     */
+    public String extractPageText(byte[] pageImage) {
+        return read(pageImage, true);
+    }
+
+    private String read(byte[] imageBytes, boolean confidential) {
+        Media media = imagePreprocessor.toMedia(imageBytes);
+        UserMessage message = UserMessage.builder()
+                .text(OCR_PROMPT)
+                .media(media)
+                .build();
+        String text = visionClient.prompt()
+                .messages(message)
+                .advisors(advisors -> advisors.param(ContentLogging.DISABLED, confidential))
+                .call()
+                .content();
+        return text != null ? text : "";
     }
 }

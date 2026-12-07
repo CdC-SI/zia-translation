@@ -44,9 +44,11 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
         PromptStats stats = PromptStats.of(request.prompt().getInstructions());
         logRequest(stats);
         ChatClientResponse response = chain.nextCall(request);
+        boolean contentLogged = !ContentLogging.isDisabled(request.context());
         List<String> texts = answerTexts(response);
-        logAnswer(stats.round(), usage(response), finishReason(response), toolCalls(response),
-                texts.stream().mapToInt(String::length).sum(), texts, "");
+        List<AssistantMessage.ToolCall> calls = toolCalls(response);
+        logAnswer(stats.round(), usage(response), finishReason(response), calls.size(), contentLogged ? calls : List.of(),
+                texts.stream().mapToInt(String::length).sum(), contentLogged ? texts : List.of(), "");
         return response;
     }
 
@@ -59,7 +61,7 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
         // the stream ends, however it ends (complete, error or cancel). Logged before the end signal goes downstream
         // (not in doFinally, which runs after it): the caller never sees the end of the stream before this log.
         return Flux.defer(() -> {
-            StreamedAnswer answer = new StreamedAnswer();
+            StreamedAnswer answer = new StreamedAnswer(!ContentLogging.isDisabled(request.context()));
             return chain.nextStream(request)
                     .doOnNext(answer::add)
                     .doOnComplete(() -> answer.logEnd(stats.round(), SignalType.ON_COMPLETE))
@@ -77,19 +79,20 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
     }
 
     /**
-     * {@code texts} are logged at DEBUG only (empty when the text was not kept); {@code ending} is empty for a call,
-     * {@code ", stream ended by <signal>"} for a stream.
+     * {@code texts} and {@code loggedToolCalls} are logged at DEBUG only (empty when not kept or when content logging
+     * is disabled for the call); {@code ending} is empty for a call, {@code ", stream ended by <signal>"} for a stream.
      */
-    private static void logAnswer(int round, Usage usage, String finishReason, List<AssistantMessage.ToolCall> toolCalls,
-                                  int answerChars, List<String> texts, String ending) {
+    private static void logAnswer(int round, Usage usage, String finishReason, int toolCallCount,
+                                  List<AssistantMessage.ToolCall> loggedToolCalls, int answerChars, List<String> texts,
+                                  String ending) {
         log.info("LLM answer round {}: promptTokens={}, completionTokens={}, finishReason={}, {} tool calls requested, "
                         + "{} answer chars{}",
                 round,
                 usage != null ? usage.getPromptTokens() : null,
                 usage != null ? usage.getCompletionTokens() : null,
-                finishReason, toolCalls.size(), answerChars, ending);
+                finishReason, toolCallCount, answerChars, ending);
         if (log.isDebugEnabled()) {
-            toolCalls.forEach(call -> log.debug("LLM answer round {}: tool call {} {}", round, call.name(), call.arguments()));
+            loggedToolCalls.forEach(call -> log.debug("LLM answer round {}: tool call {} {}", round, call.name(), call.arguments()));
             texts.stream()
                     .filter(text -> !text.isEmpty())
                     .forEach(text -> log.debug("LLM answer round {}: answer text: {}", round, text));
@@ -142,11 +145,17 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
      * stream does not hold a copy of the whole answer.
      */
     private static final class StreamedAnswer {
-        private final StringBuilder text = log.isDebugEnabled() ? new StringBuilder() : null;
+        private final boolean contentLogged;
+        private final StringBuilder text;
         private final List<AssistantMessage.ToolCall> toolCalls = new ArrayList<>();
         private int answerChars;
         private Usage usage;
         private String finishReason;
+
+        StreamedAnswer(boolean contentLogged) {
+            this.contentLogged = contentLogged;
+            this.text = contentLogged && log.isDebugEnabled() ? new StringBuilder() : null;
+        }
 
         void add(ChatClientResponse chunk) {
             for (String chunkText : answerTexts(chunk)) {
@@ -168,7 +177,8 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
 
         void logEnd(int round, SignalType signal) {
             List<String> texts = text != null ? List.of(text.toString()) : List.of();
-            logAnswer(round, usage, finishReason, toolCalls, answerChars, texts, ", stream ended by " + signal);
+            logAnswer(round, usage, finishReason, toolCalls.size(), contentLogged ? toolCalls : List.of(), answerChars,
+                    texts, ", stream ended by " + signal);
         }
     }
 

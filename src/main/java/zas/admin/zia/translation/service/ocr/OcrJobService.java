@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executor;
@@ -91,24 +92,23 @@ public class OcrJobService {
     void process(String jobId, byte[] document, DocumentParser parser, List<Integer> selected) {
         jobStore.update(jobId, OcrJob::running);
         try {
-            List<byte[]> images;
-            try {
-                images = parser.renderSelectedPages(document, selected);
-            } catch (IOException | RuntimeException ex) {
-                log.warn("OCR job {} failed: unreadable document ({})", jobId, ex.getClass().getSimpleName());
+            List<byte[]> images = render(jobId, document, parser, selected);
+            if (images.stream().allMatch(Objects::isNull)) {
+                log.warn("OCR job {} failed: unreadable document", jobId);
                 jobStore.update(jobId, job -> job.failed(
                         new OcrError(OcrError.UNREADABLE_DOCUMENT, "The document cannot be read."), Instant.now()));
                 return;
             }
-            if (images.size() != selected.size()) {
-                throw new IllegalStateException("%d pages rendered instead of %d"
-                        .formatted(images.size(), selected.size()));
-            }
             int read = 0;
             for (int index = 0; index < selected.size(); index++) {
                 int page = selected.get(index);
+                byte[] image = images.get(index);
+                if (image == null) {
+                    jobStore.update(jobId, job -> job.pageFailed(page));
+                    continue;
+                }
                 try {
-                    String markdown = ocr.extractText(List.of(images.get(index))).getFirst();
+                    String markdown = ocr.extractPageText(image);
                     jobStore.update(jobId, job -> job.pageRead(new OcrPage(page, markdown)));
                     read++;
                 } catch (RuntimeException ex) {
@@ -128,6 +128,40 @@ public class OcrJobService {
             log.error("OCR job {} failed", jobId, ex);
             jobStore.update(jobId, job -> job.failed(
                     new OcrError(OcrError.INTERNAL_ERROR, "Unexpected OCR error."), Instant.now()));
+        }
+    }
+
+    /**
+     * Renders the selected pages at once or, when that fails, page by page so that one broken page does not lose the
+     * others.
+     *
+     * @return one image per selected page, {@code null} for a page that cannot be rendered
+     */
+    private static List<byte[]> render(String jobId, byte[] document, DocumentParser parser, List<Integer> selected) {
+        List<byte[]> images;
+        try {
+            images = parser.renderSelectedPages(document, selected);
+        } catch (IOException | RuntimeException ex) {
+            log.warn("OCR job {}: rendering failed ({}), rendering the pages one by one", jobId,
+                    ex.getClass().getSimpleName());
+            List<byte[]> pageImages = new ArrayList<>(selected.size());
+            for (int page : selected) {
+                pageImages.add(renderPage(jobId, document, parser, page));
+            }
+            return pageImages;
+        }
+        if (images.size() != selected.size()) {
+            throw new IllegalStateException("%d pages rendered instead of %d".formatted(images.size(), selected.size()));
+        }
+        return images;
+    }
+
+    private static byte[] renderPage(String jobId, byte[] document, DocumentParser parser, int page) {
+        try {
+            return parser.renderSelectedPages(document, List.of(page)).getFirst();
+        } catch (IOException | RuntimeException ex) {
+            log.warn("OCR job {}: page {} cannot be rendered ({})", jobId, page, ex.getClass().getSimpleName());
+            return null;
         }
     }
 

@@ -48,9 +48,9 @@ class OcrJobServiceTest {
         when(imageParser.supportedMimeTypes()).thenReturn(List.of("image/png"));
         when(imageParser.pageCount(any())).thenReturn(1);
         when(imageParser.renderSelectedPages(any(), anyList())).thenReturn(List.of(PNG));
-        when(ocr.extractText(anyList())).thenAnswer(invocation -> {
-            List<byte[]> images = invocation.getArgument(0);
-            return List.of("# Page " + images.getFirst()[0]);
+        when(ocr.extractPageText(any())).thenAnswer(invocation -> {
+            byte[] image = invocation.getArgument(0);
+            return "# Page " + image[0];
         });
     }
 
@@ -169,9 +169,9 @@ class OcrJobServiceTest {
         List<OcrJobResponse> seen = new ArrayList<>();
         doAnswer(invocation -> {
             seen.add(service.find(submitted.jobId()).orElseThrow());
-            List<byte[]> images = invocation.getArgument(0);
-            return List.of("# Page " + images.getFirst()[0]);
-        }).when(ocr).extractText(anyList());
+            byte[] image = invocation.getArgument(0);
+            return "# Page " + image[0];
+        }).when(ocr).extractPageText(any());
 
         runAll(service, submitted);
 
@@ -184,12 +184,12 @@ class OcrJobServiceTest {
     void process_failedPage_isReportedAndOthersAreRead() throws IOException {
         OcrJobService service = service(20);
         doAnswer(invocation -> {
-            List<byte[]> images = invocation.getArgument(0);
-            if (images.getFirst()[0] == 2) {
+            byte[] image = invocation.getArgument(0);
+            if (image[0] == 2) {
                 throw new IllegalStateException("model down");
             }
-            return List.of("# Page " + images.getFirst()[0]);
-        }).when(ocr).extractText(anyList());
+            return "# Page " + image[0];
+        }).when(ocr).extractPageText(any());
 
         OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2, 3)));
 
@@ -201,7 +201,7 @@ class OcrJobServiceTest {
     @Test
     void process_allPagesFailed_failsTheJob() throws IOException {
         OcrJobService service = service(20);
-        doThrow(new IllegalStateException("model down")).when(ocr).extractText(anyList());
+        doThrow(new IllegalStateException("model down")).when(ocr).extractPageText(any());
 
         OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2)));
 
@@ -220,6 +220,25 @@ class OcrJobServiceTest {
         assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
         assertThat(done.error().code()).isEqualTo(OcrError.UNREADABLE_DOCUMENT);
         verifyNoInteractions(ocr);
+    }
+
+    @Test
+    void process_brokenPage_isRenderedAloneAndReportedAsFailed() throws IOException {
+        OcrJobService service = service(20);
+        doAnswer(invocation -> {
+            List<Integer> pages = invocation.getArgument(1);
+            if (pages.contains(2)) {
+                throw new IOException("broken page");
+            }
+            return pages.stream().map(page -> new byte[]{page.byteValue()}).toList();
+        }).when(pdfParser).renderSelectedPages(any(), anyList());
+
+        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2, 3)));
+
+        assertThat(done.status()).isEqualTo(OcrStatus.SUCCEEDED);
+        assertThat(done.pages()).extracting(OcrPage::markdown).containsExactly("# Page 1", "# Page 3");
+        assertThat(done.failedPages()).containsExactly(2);
+        verify(pdfParser).renderSelectedPages(PDF, List.of(2));
     }
 
     @Test

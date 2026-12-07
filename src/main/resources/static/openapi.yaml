@@ -448,7 +448,7 @@ paths:
         page, as Markdown (same prompt and preprocessing as the OCR of the translation). Used by `zia-mcp` for the
         scanned pages of Gaime documents. Without `pages`, every page is read. Pages outside the document are ignored
         with a warning; at most `zia.ocr.max-pages` (default 20) pages are read, the first requested ones, with a
-        warning. A page that cannot be read is listed in `failedPages` without failing the job. Jobs are kept
+        warning. A page that cannot be rendered or read is listed in `failedPages` without failing the job. Jobs are kept
         `zia.ocr.job-ttl` (default 1h) after their completion; their content is never logged.
       parameters:
         - in: query

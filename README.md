@@ -265,8 +265,10 @@ pour les pages scannées des documents Gaime. Même accès que le reste du servi
 - Sans `pages`, toutes les pages sont lues ; les pages hors du document sont ignorées avec un avertissement, et au
   plus `zia.ocr.max-pages` pages sont lues (les premières demandées, avec un avertissement).
 - Chaque page est lue par un appel au modèle vision (même prompt et même prétraitement que l'OCR de la traduction).
-  Une page en échec est ajoutée à `failedPages` sans faire échouer le job, qui passe à `SUCCEEDED` dès qu'une page
-  est lue. Sinon `FAILED` avec `{code, message}` : `UNREADABLE_DOCUMENT`, `OCR_FAILED` ou `INTERNAL_ERROR`.
+  Une page en échec (rendu ou lecture) est ajoutée à `failedPages` sans faire échouer le job, qui passe à `SUCCEEDED`
+  dès qu'une page est lue. Sinon `FAILED` avec `{code, message}` : `UNREADABLE_DOCUMENT` (aucune page rendue),
+  `OCR_FAILED` ou `INTERNAL_ERROR`. Le texte lu n'est jamais journalisé, même par le diagnostic
+  `ZIA_PROMPT_SIZE_LOGGING_ENABLED`.
 - Erreurs à la soumission : `400` (fichier absent, type non supporté, document illisible ou sans page, aucune page
   demandée dans le document), `413` (fichier trop grand, `zia.translation.pdf.max-file-size`), `429` (exécuteur
   saturé, `Retry-After: 30`).
