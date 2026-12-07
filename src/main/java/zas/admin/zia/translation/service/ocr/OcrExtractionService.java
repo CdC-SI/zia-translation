@@ -5,6 +5,7 @@ import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.content.Media;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
+import zas.admin.zia.translation.service.ContentLogging;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
 import java.awt.image.BufferedImage;
@@ -32,6 +33,18 @@ public class OcrExtractionService {
      * Extracts the text of one rendered page with the vision model.
      */
     public String extractText(BufferedImage pageImage) {
+        return read(pageImage, false);
+    }
+
+    /**
+     * Reads the text of one page; the answer is never logged, even by the diagnostic advisors (documents of insured
+     * persons).
+     */
+    public String extractPageText(BufferedImage pageImage) {
+        return read(pageImage, true);
+    }
+
+    private String read(BufferedImage pageImage, boolean confidential) {
         Media media = imagePreprocessor.toMedia(pageImage);
         UserMessage message = UserMessage.builder()
                 .text(OCR_PROMPT)
@@ -39,6 +52,7 @@ public class OcrExtractionService {
                 .build();
         String text = visionClient.prompt()
                 .messages(message)
+                .advisors(advisors -> advisors.param(ContentLogging.DISABLED, confidential))
                 .call()
                 .content();
         return text != null ? text : "";
