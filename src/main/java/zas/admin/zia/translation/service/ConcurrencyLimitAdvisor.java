@@ -77,7 +77,7 @@ class ConcurrencyLimitAdvisor implements CallAdvisor, StreamAdvisor {
 
     @Override
     public int getOrder() {
-        // just outside FinishReasonAdvisor (LOWEST_PRECEDENCE - 1), itself just outside the model call
-        return Ordered.LOWEST_PRECEDENCE - 2;
+        // just outside FinishReasonAdvisor (-2) and PromptSizeLoggingAdvisor (-1), around the model call
+        return Ordered.LOWEST_PRECEDENCE - 3;
     }
 }
