@@ -113,6 +113,17 @@ class OcrJobServiceTest {
     }
 
     @Test
+    void submit_hugeDocumentWithoutPages_selectsOnlyMaxPages() throws IOException {
+        when(pdfParser.pageCount(any())).thenReturn(Integer.MAX_VALUE);
+
+        OcrJobResponse submitted = service(2).submit(pdf(PDF), null);
+
+        assertThat(submitted.requestedPages()).containsExactly(1, 2);
+        assertThat(submitted.warnings()).containsExactly("Only 2 of the %d requested pages are read"
+                .formatted(Integer.MAX_VALUE));
+    }
+
+    @Test
     void submit_image_readsItsSinglePage() throws IOException {
         OcrJobService service = service(20);
 
@@ -219,6 +230,7 @@ class OcrJobServiceTest {
 
         assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
         assertThat(done.error().code()).isEqualTo(OcrError.UNREADABLE_DOCUMENT);
+        assertThat(done.failedPages()).containsExactly(1, 2, 3, 4, 5);
         verifyNoInteractions(ocr);
     }
 

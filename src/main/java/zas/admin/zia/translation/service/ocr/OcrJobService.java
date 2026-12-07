@@ -95,6 +95,7 @@ public class OcrJobService {
             List<byte[]> images = render(jobId, document, parser, selected);
             if (images.stream().allMatch(Objects::isNull)) {
                 log.warn("OCR job {} failed: unreadable document", jobId);
+                selected.forEach(page -> jobStore.update(jobId, job -> job.pageFailed(page)));
                 jobStore.update(jobId, job -> job.failed(
                         new OcrError(OcrError.UNREADABLE_DOCUMENT, "The document cannot be read."), Instant.now()));
                 return;
@@ -168,18 +169,22 @@ public class OcrJobService {
     private List<Integer> selectPages(List<Integer> requested, int pageCount, List<String> warnings) {
         List<Integer> selected = new ArrayList<>();
         if (requested == null || requested.isEmpty()) {
-            for (int page = 1; page <= pageCount; page++) {
+            int read = Math.min(pageCount, maxPages);
+            for (int page = 1; page <= read; page++) {
                 selected.add(page);
             }
-        } else {
-            requested.stream().distinct().sorted(Comparator.nullsFirst(Comparator.naturalOrder())).forEach(page -> {
-                if (page == null || page < 1 || page > pageCount) {
-                    warnings.add("Page %s ignored: the document has %d pages".formatted(page, pageCount));
-                } else {
-                    selected.add(page);
-                }
-            });
+            if (read < pageCount) {
+                warnings.add("Only %d of the %d requested pages are read".formatted(read, pageCount));
+            }
+            return List.copyOf(selected);
         }
+        requested.stream().distinct().sorted(Comparator.nullsFirst(Comparator.naturalOrder())).forEach(page -> {
+            if (page == null || page < 1 || page > pageCount) {
+                warnings.add("Page %s ignored: the document has %d pages".formatted(page, pageCount));
+            } else {
+                selected.add(page);
+            }
+        });
         if (selected.isEmpty()) {
             throw new InvalidDocumentException("No requested page exists in the document (%d pages)."
                     .formatted(pageCount));
