@@ -216,7 +216,16 @@ Un appel en échec donne un avertissement. Si **aucun** appel ne réussit, le jo
   - les `ENUM` doivent faire partie des valeurs autorisées.
 
   Une valeur non normalisable est rejetée, avec un avertissement.
-- **Confiance** (`ConfidenceCalculator`) : la confiance déclarée par le modèle est plafonnée dans deux cas :
+- **Confiance déclarée** (`ConfidenceLevel`) : le modèle répond par un libellé, pas par un nombre :
+  - `high` (0.9) : valeur lisible et recopiée telle qu'imprimée ;
+  - `medium` (0.6) : valeur lisible mais interprétée (reformatée, déduite du contexte, libellé ambigu) ;
+  - `low` (0.3) : valeur en partie illisible, coupée, ou choisie entre plusieurs candidates.
+
+  Un libellé coûte un ou deux tokens, là où un nombre libre peut s'étendre en une longue suite de décimales en
+  décodage guidé. Un nombre renvoyé malgré tout (p. ex. en mode `json_object`) est accepté et ramené dans [0, 1].
+  `PageClassifier` utilise les mêmes libellés pour sa `confidence` (confiance dans `documentRole`). L'API renvoie
+  un score numérique.
+- **Confiance calculée** (`ConfidenceCalculator`) : le score déclaré est plafonné dans deux cas :
   - à `zia.extraction.confidence.no-evidence-cap` (0.3) si aucune preuve n'est donnée ;
   - à `zia.extraction.confidence.unmatched-evidence-cap` (0.5) si la valeur ne se retrouve pas dans sa preuve.
 

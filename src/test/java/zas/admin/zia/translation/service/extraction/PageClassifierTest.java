@@ -71,7 +71,7 @@ class PageClassifierTest {
         answerContent = """
                 {"title": "Rechnung für Hörgeräteversorgung", "recipient": "IV-Stelle Bern", "formId": "300.001",
                  "printedPageNumber": 2, "printedPageCount": 2, "continuesPreviousPage": true,
-                 "documentRole": "MAIN", "documentType": "FORM", "evidence": "Seite 2 von 2", "confidence": 0.9}""";
+                 "documentRole": "MAIN", "documentType": "FORM", "evidence": "Seite 2 von 2", "confidence": "high"}""";
 
         ClassifiedPage result = classifier("json_schema").classify(new PageImage(2, pageImage()), 8, REQUEST,
                 List.of(new PageClassification(1, DocumentRole.MAIN, DocumentType.FORM, "300.001", null, null)));
@@ -87,6 +87,8 @@ class PageClassifierTest {
         assertThat(schema.get("properties").get("documentRole").get("enum").toString())
                 .isEqualTo("[\"MAIN\",\"SUPPORTING\",\"OTHER\"]");
         assertThat(schema.get("properties").get("documentType").get("enum").toString()).contains("POWER_OF_ATTORNEY");
+        assertThat(schema.get("properties").get("confidence").get("enum").toString())
+                .isEqualTo("[\"high\",\"medium\",\"low\"]");
         JsonNode messages = sent.get("messages");
         String text = messages.get(messages.size() - 1).get("content").get(0).get("text").asString();
         assertThat(text)
