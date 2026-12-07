@@ -65,12 +65,45 @@ class PdfDocumentParser implements DocumentParser {
         }
     }
 
-    /** Walks the image XObjects of every page, including those nested in form XObjects, without decoding them. */
+    /** Walks image XObjects in page and annotation appearance resources, including nested forms, without decoding. */
     static boolean containsJpxImage(PDDocument document) {
         Set<COSBase> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         for (PDPage page : document.getPages()) {
             PDResources resources = page.getResources();
-            if (resources != null && containsJpxImage(resources.getCOSObject(), visited)) {
+            if ((resources != null && containsJpxImage(resources.getCOSObject(), visited))
+                    || containsJpxInAnnotationAppearances(page.getCOSObject(), visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsJpxInAnnotationAppearances(COSDictionary page, Set<COSBase> visited) {
+        COSArray annotations = page.getCOSArray(COSName.ANNOTS);
+        if (annotations == null) {
+            return false;
+        }
+        for (COSBase annotation : annotations) {
+            COSBase value = annotation instanceof COSObject reference ? reference.getObject() : annotation;
+            if (value instanceof COSDictionary dictionary
+                    && containsJpxInAppearance(dictionary.getDictionaryObject(COSName.AP), visited)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsJpxInAppearance(COSBase appearance, Set<COSBase> visited) {
+        COSBase value = appearance instanceof COSObject reference ? reference.getObject() : appearance;
+        if (value instanceof COSStream stream) {
+            return visited.add(stream)
+                    && containsJpxImage(stream.getCOSDictionary(COSName.RESOURCES), visited);
+        }
+        if (!(value instanceof COSDictionary dictionary) || !visited.add(dictionary)) {
+            return false;
+        }
+        for (COSName name : dictionary.keySet()) {
+            if (containsJpxInAppearance(dictionary.getItem(name), visited)) {
                 return true;
             }
         }

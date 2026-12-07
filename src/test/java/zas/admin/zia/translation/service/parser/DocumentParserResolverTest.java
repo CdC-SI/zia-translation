@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -52,6 +53,14 @@ class DocumentParserResolverTest {
     @Test
     void resolve_webp_choosesTheImageParser() {
         assertThat(resolver.resolve(WEBP)).isSameAs(imageParser);
+    }
+
+    @Test
+    void resolve_pngContainingPdfHeader_choosesTheImageParser() throws IOException {
+        byte[] png = pngWithTextComment("%PDF-1.7");
+
+        assertThat(DocumentParserResolver.detectMimeType(png)).isEqualTo("image/png");
+        assertThat(resolver.resolve(png)).isSameAs(imageParser);
     }
 
     @Test
@@ -119,6 +128,25 @@ class DocumentParserResolverTest {
     private static byte[] image(String format) throws IOException {
         try (var out = new ByteArrayOutputStream()) {
             ImageIO.write(new BufferedImage(8, 8, BufferedImage.TYPE_INT_RGB), format, out);
+            return out.toByteArray();
+        }
+    }
+
+    private static byte[] pngWithTextComment(String comment) throws IOException {
+        byte[] png = image("png");
+        int iendOffset = png.length - 12;
+        byte[] type = "tEXt".getBytes(StandardCharsets.US_ASCII);
+        byte[] data = ("Comment\0" + comment).getBytes(StandardCharsets.ISO_8859_1);
+        CRC32 crc = new CRC32();
+        crc.update(type);
+        crc.update(data);
+        try (var out = new ByteArrayOutputStream()) {
+            out.write(png, 0, iendOffset);
+            out.write(new byte[]{0, 0, 0, (byte) data.length});
+            out.write(type);
+            out.write(data);
+            out.write(java.nio.ByteBuffer.allocate(4).putInt((int) crc.getValue()).array());
+            out.write(png, iendOffset, 12);
             return out.toByteArray();
         }
     }

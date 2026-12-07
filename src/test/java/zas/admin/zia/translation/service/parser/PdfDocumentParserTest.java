@@ -46,6 +46,12 @@ class PdfDocumentParserTest {
     }
 
     @Test
+    void validate_jpeg2000ImageInAnnotationAppearance_rejected() throws IOException {
+        assertThatThrownBy(() -> parser.validate(pdfWithAnnotationImage(COSName.JPX_DECODE)))
+                .isInstanceOf(InvalidDocumentException.class);
+    }
+
+    @Test
     void validate_jpeg2000InFilterArray_rejected() throws IOException {
         COSArray filters = new COSArray();
         filters.add(COSName.FLATE_DECODE);
@@ -112,6 +118,33 @@ class PdfDocumentParserTest {
         COSDictionary resources = new COSDictionary();
         resources.setItem(COSName.XOBJECT, xObjects);
         return resources;
+    }
+
+    private static byte[] pdfWithAnnotationImage(COSBase filter) throws IOException {
+        try (PDDocument document = new PDDocument()) {
+            COSStream image = document.getDocument().createCOSStream();
+            image.setItem(COSName.TYPE, COSName.XOBJECT);
+            image.setItem(COSName.SUBTYPE, COSName.IMAGE);
+            image.setItem(COSName.FILTER, filter);
+
+            COSStream appearance = document.getDocument().createCOSStream();
+            appearance.setItem(COSName.SUBTYPE, COSName.FORM);
+            appearance.setItem(COSName.RESOURCES, xObjects("Im1", image));
+
+            COSDictionary appearanceDictionary = new COSDictionary();
+            appearanceDictionary.setItem(COSName.N, appearance);
+            COSDictionary annotation = new COSDictionary();
+            annotation.setItem(COSName.AP, appearanceDictionary);
+            COSArray annotations = new COSArray();
+            annotations.add(annotation);
+
+            PDPage page = new PDPage();
+            page.getCOSObject().setItem(COSName.ANNOTS, annotations);
+            document.addPage(page);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            document.save(out);
+            return out.toByteArray();
+        }
     }
 
     @Test

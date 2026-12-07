@@ -189,16 +189,17 @@ public class TranslationService {
         });
     }
 
-    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy) {
+    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy)
+            throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
+        byte[] bytes = validateAndRead(file);
+        DocumentParser parser = parserResolver.resolve(bytes);
         // the document is opened once and closed when the stream completes, fails or is cancelled
         return Flux.using(
-                () -> openPages(file),
-                // up to pages-in-flight pages translated at once; their events are still emitted page after page
+                () -> openPages(parser, bytes),
                 pages -> Flux.range(0, pages.pageCount())
-                        .flatMapSequential(index -> streamPageTranslation(pages, index, language, resolvedStrategy),
-                                pagesInFlight),
+                        .concatMap(index -> streamPageTranslation(pages, index, language, resolvedStrategy)),
                 TranslationService::closeQuietly)
                 .subscribeOn(translationScheduler);
     }
@@ -380,6 +381,10 @@ public class TranslationService {
     private DocumentPages openPages(MultipartFile file) throws IOException {
         byte[] bytes = validateAndRead(file);
         DocumentParser parser = parserResolver.resolve(bytes);
+        return openPages(parser, bytes);
+    }
+
+    private static DocumentPages openPages(DocumentParser parser, byte[] bytes) {
         try {
             return parser.open(bytes);
         } catch (IOException exception) {

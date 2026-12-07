@@ -409,6 +409,18 @@ class TranslationServiceTest {
     }
 
     @Test
+    void translateToTextStream_invalidDocument_rejectedBeforeReturningPublisher() throws IOException {
+        MockMultipartFile file = new MockMultipartFile("file", "test.png", "image/png", imageBytes("png"));
+        org.mockito.Mockito.doThrow(new InvalidDocumentException("unsupported image"))
+                .when(imageParser).validate(any());
+
+        assertThatThrownBy(() -> singleService.translateToTextStream(file, "fr", null))
+                .isInstanceOf(InvalidDocumentException.class)
+                .hasMessage("unsupported image");
+        verify(imageParser, never()).open(any());
+    }
+
+    @Test
     void submitPdfTranslation_withExplicitSingleStrategy_overridesDualDefault() throws IOException {
         when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
                 new TranslationJob("job-1", JobStatus.PENDING, java.time.Instant.now(), null, null, JobOutputFormat.PDF));
@@ -828,12 +840,17 @@ class TranslationServiceTest {
     }
 
     @Test
-    void translateToTextStream_parallel_pagesStillEmittedInOrder() throws IOException {
+    void translateToTextStream_serializesPagesAndEmitsInOrder() throws IOException {
         when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(5));
+        AtomicInteger activeStreams = new AtomicInteger();
+        AtomicInteger maxActiveStreams = new AtomicInteger();
         when(textTranslationService.translatePageSingleStrategyStream(any(), any(TargetLanguage.class))).thenAnswer(invocation -> {
             int page = pageOf(invocation.getArgument(0));
-            // later pages answer faster than earlier ones
-            return Flux.just("p" + page + "a", "p" + page + "b").delayElements(java.time.Duration.ofMillis(60 - page * 10L));
+            return Flux.just("p" + page + "a", "p" + page + "b")
+                    .delayElements(java.time.Duration.ofMillis(20))
+                    .doOnSubscribe(ignored ->
+                            maxActiveStreams.accumulateAndGet(activeStreams.incrementAndGet(), Math::max))
+                    .doFinally(ignored -> activeStreams.decrementAndGet());
         });
 
         List<Integer> pageOfEachEvent = parallelService("single", 4)
@@ -846,6 +863,7 @@ class TranslationServiceTest {
                 .block(java.time.Duration.ofSeconds(5));
 
         assertThat(pageOfEachEvent).containsExactly(1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5);
+        assertThat(maxActiveStreams).hasValue(1);
     }
 
     @Test
