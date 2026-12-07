@@ -28,6 +28,12 @@ Deux stratégies existent :
 
 Un pied de page signale que le document a été traduit par une IA.
 
+Les jobs asynchrones (`/pdf`, `/md`, extractions) gardent leur fichier en mémoire jusqu'à leur fin. Deux limites
+protègent la mémoire ; au-delà, la réponse est un `429` avec `Retry-After` :
+- `zia.translation.async.queue-capacity` (`ZIA_TRANSLATION_ASYNC_QUEUE_CAPACITY`, 100) : jobs en attente ;
+- `zia.translation.async.max-queued-size` (`ZIA_TRANSLATION_ASYNC_MAX_QUEUED_SIZE`, 512MB) : taille totale des
+  documents des jobs acceptés, à garder bien en dessous du heap (`-Xmx`).
+
 ### Extraction de données (`/api/v1`)
 
 | Route | Description |
@@ -94,7 +100,9 @@ Le service fait les vérifications suivantes :
    en JBIG2 ou en JPEG 2000 (PDF « haute compression » des multifonctions) sont décodés.
 
 Le job est créé à l'état `PENDING` et confié à l'exécuteur asynchrone. La réponse est un `202`, avec les en-têtes
-`Location` et `Retry-After`. Si l'exécuteur est saturé, la réponse est un `429`.
+`Location` et `Retry-After`. Si l'exécuteur est saturé, ou si les documents des jobs acceptés (en attente ou en
+cours, traduction et extraction confondues) dépassent `zia.translation.async.max-queued-size` (512 MB par défaut),
+la réponse est un `429` avec `Retry-After`.
 
 ### 2.2 Profils d'extraction
 
@@ -210,7 +218,16 @@ Un appel en échec donne un avertissement. Si **aucun** appel ne réussit, le jo
   - les `ENUM` doivent faire partie des valeurs autorisées.
 
   Une valeur non normalisable est rejetée, avec un avertissement.
-- **Confiance** (`ConfidenceCalculator`) : la confiance déclarée par le modèle est plafonnée dans deux cas :
+- **Confiance déclarée** (`ConfidenceLevel`) : le modèle répond par un libellé, pas par un nombre :
+  - `high` (0.9) : valeur lisible et recopiée telle qu'imprimée ;
+  - `medium` (0.6) : valeur lisible mais interprétée (reformatée, déduite du contexte, libellé ambigu) ;
+  - `low` (0.3) : valeur en partie illisible, coupée, ou choisie entre plusieurs candidates.
+
+  Un libellé coûte un ou deux tokens, là où un nombre libre peut s'étendre en une longue suite de décimales en
+  décodage guidé. Un nombre renvoyé malgré tout (p. ex. en mode `json_object`) est accepté et ramené dans [0, 1].
+  `PageClassifier` utilise les mêmes libellés pour sa `confidence` (confiance dans `documentRole`). L'API renvoie
+  un score numérique.
+- **Confiance calculée** (`ConfidenceCalculator`) : le score déclaré est plafonné dans deux cas :
   - à `zia.extraction.confidence.no-evidence-cap` (0.3) si aucune preuve n'est donnée ;
   - à `zia.extraction.confidence.unmatched-evidence-cap` (0.5) si la valeur ne se retrouve pas dans sa preuve.
 

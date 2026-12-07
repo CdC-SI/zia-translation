@@ -61,7 +61,8 @@ public final class DocumentParserResolver {
      * Detects the MIME type from the content only ({@code application/octet-stream} when unknown).
      */
     public static String detectMimeType(byte[] documentBytes) {
-        return hasPdfHeader(documentBytes) ? PDF_MIME_TYPE : TIKA.detect(documentBytes);
+        String detected = TIKA.detect(documentBytes);
+        return detected.startsWith("image/") || !hasPdfHeader(documentBytes) ? detected : PDF_MIME_TYPE;
     }
 
     private static boolean hasPdfHeader(byte[] bytes) {

@@ -34,6 +34,7 @@ import zas.admin.zia.translation.service.dto.TranslationJobResponse;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.image.ImagePreprocessingException;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.job.JobOutputFormat;
 import zas.admin.zia.translation.service.job.JobStatus;
 import zas.admin.zia.translation.service.job.TranslationJob;
@@ -68,6 +69,7 @@ public class TranslationService {
     private final MarkdownStorageService markdownStorageService;
     private final TargetLanguageResolver targetLanguageResolver;
     private final Executor translationTaskExecutor;
+    private final DocumentMemoryBudget memoryBudget;
     private final Scheduler translationScheduler;
     private final TranslationStrategy defaultStrategy;
     private final long maxFileSizeBytes;
@@ -86,6 +88,7 @@ public class TranslationService {
             MarkdownStorageService markdownStorageService,
             TargetLanguageResolver targetLanguageResolver,
             @Qualifier("translationTaskExecutor") Executor translationTaskExecutor,
+            DocumentMemoryBudget memoryBudget,
             @Value("${zia.translation.strategy}") String strategy,
             @Value("${zia.translation.pdf.max-file-size}") String maxFileSize,
             @Value("${zia.translation.text.max-length}") int maxTextLength,
@@ -105,6 +108,7 @@ public class TranslationService {
         this.markdownStorageService = markdownStorageService;
         this.targetLanguageResolver = targetLanguageResolver;
         this.translationTaskExecutor = translationTaskExecutor;
+        this.memoryBudget = memoryBudget;
         this.translationScheduler = Schedulers.fromExecutor(translationTaskExecutor);
         this.defaultStrategy = TranslationStrategy.fromString(strategy);
         this.maxFileSizeBytes = parseSize(maxFileSize);
@@ -118,7 +122,7 @@ public class TranslationService {
         DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        TranslationJob job = submitJob(JobOutputFormat.PDF,
+        TranslationJob job = submitJob(JobOutputFormat.PDF, bytes.length,
                 jobId -> processPdfJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
@@ -130,21 +134,40 @@ public class TranslationService {
         DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        TranslationJob job = submitJob(JobOutputFormat.MARKDOWN,
+        TranslationJob job = submitJob(JobOutputFormat.MARKDOWN, bytes.length,
                 jobId -> processMarkdownJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
     }
 
     /**
-     * Creates the job and queues its processing as one step: when the executor is full, the job is removed again
+     * Creates the job and queues its processing as one step. The document's bytes are counted in the shared
+     * {@link DocumentMemoryBudget} until the job ends. When the budget or the executor is full, no job is left behind
      * and the caller gets a {@link TranslationCapacityExceededException} (HTTP 429) instead of a job stuck in PENDING.
      */
-    private TranslationJob submitJob(JobOutputFormat outputFormat, Consumer<String> processing) {
-        TranslationJob job = translationJobStore.createPendingJob(outputFormat);
+    private TranslationJob submitJob(JobOutputFormat outputFormat, long documentBytes, Consumer<String> processing) {
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(documentBytes).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected {} job of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), outputFormat, documentBytes);
+            return new TranslationCapacityExceededException("Too many documents waiting, retry later.");
+        });
+        TranslationJob job;
         try {
-            translationTaskExecutor.execute(() -> processing.accept(job.jobId()));
+            job = translationJobStore.createPendingJob(outputFormat);
+        } catch (RuntimeException exception) {
+            reservation.release();
+            throw exception;
+        }
+        try {
+            translationTaskExecutor.execute(() -> {
+                try {
+                    processing.accept(job.jobId());
+                } finally {
+                    reservation.release();
+                }
+            });
         } catch (RejectedExecutionException exception) {
+            reservation.release();
             translationJobStore.delete(job.jobId());
             log.warn("Translation queue full, rejected {} job", outputFormat);
             throw new TranslationCapacityExceededException("Too many translations in progress, retry later.", exception);
@@ -171,17 +194,19 @@ public class TranslationService {
         });
     }
 
-    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy) {
+    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy)
+            throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
+        byte[] bytes = validateAndRead(file);
+        DocumentParser parser = parserResolver.resolve(bytes);
         // the document is opened once and closed when the stream completes, fails or is cancelled
-        return Flux.usingWhen(
-                Mono.fromCallable(() -> openPages(file)).subscribeOn(translationScheduler),
-                // up to pages-in-flight pages translated at once; their events are still emitted page after page
+        return Flux.using(
+                () -> openPages(parser, bytes),
                 pages -> Flux.range(0, pages.pageCount())
-                        .flatMapSequential(index -> streamPageTranslation(pages, index, language, resolvedStrategy),
-                                pagesInFlight),
-                pages -> Mono.fromRunnable(() -> closeQuietly(pages)));
+                        .concatMap(index -> streamPageTranslation(pages, index, language, resolvedStrategy)),
+                TranslationService::closeQuietly)
+                .subscribeOn(translationScheduler);
     }
 
     private Flux<TranslationStreamEvent> streamPageTranslation(DocumentPages pages, int index, TargetLanguage targetLanguage, TranslationStrategy strategy) {
@@ -361,6 +386,10 @@ public class TranslationService {
     private DocumentPages openPages(MultipartFile file) throws IOException {
         byte[] bytes = validateAndRead(file);
         DocumentParser parser = parserResolver.resolve(bytes);
+        return openPages(parser, bytes);
+    }
+
+    private static DocumentPages openPages(DocumentParser parser, byte[] bytes) {
         try {
             return parser.open(bytes);
         } catch (IOException exception) {

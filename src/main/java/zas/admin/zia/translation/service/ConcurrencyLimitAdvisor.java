@@ -8,7 +8,6 @@ import org.springframework.ai.chat.client.advisor.api.StreamAdvisor;
 import org.springframework.ai.chat.client.advisor.api.StreamAdvisorChain;
 import org.springframework.core.Ordered;
 import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.concurrent.Semaphore;
@@ -47,13 +46,14 @@ class ConcurrencyLimitAdvisor implements CallAdvisor, StreamAdvisor {
     @Override
     public Flux<ChatClientResponse> adviseStream(ChatClientRequest request, StreamAdvisorChain chain) {
         // waiting for a slot blocks: done on boundedElastic, never on a Reactor event-loop thread
-        return Flux.usingWhen(
-                Mono.fromCallable(() -> {
+        return Flux.using(
+                () -> {
                     acquire();
                     return Boolean.TRUE;
-                }).subscribeOn(Schedulers.boundedElastic()),
+                },
                 slot -> chain.nextStream(request),
-                slot -> Mono.fromRunnable(slots::release));
+                slot -> slots.release())
+                .subscribeOn(Schedulers.boundedElastic());
     }
 
     /** Waits for a slot; a cancelled page task (interrupted) stops waiting instead of calling the model. */
@@ -77,7 +77,7 @@ class ConcurrencyLimitAdvisor implements CallAdvisor, StreamAdvisor {
 
     @Override
     public int getOrder() {
-        // just outside FinishReasonAdvisor (LOWEST_PRECEDENCE - 1), itself just outside the model call
-        return Ordered.LOWEST_PRECEDENCE - 2;
+        // just outside FinishReasonAdvisor (-2) and PromptSizeLoggingAdvisor (-1), around the model call
+        return Ordered.LOWEST_PRECEDENCE - 3;
     }
 }

@@ -17,15 +17,20 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.core.Ordered;
 import reactor.core.publisher.Flux;
+import reactor.core.publisher.SignalType;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
  * Diagnostic: logs the size of every prompt sent to the model and the usage it reports. Added to the chat clients
- * only when {@code zia.internal.prompt-size-logging.enabled=true}. Ordered inside the tool-calling loop
- * (like {@link FinishReasonAdvisor}): each round of the loop is logged, so a prompt that grows with tool calls
- * shows up round after round. Sizes and counts go to INFO; the tool-call arguments (fragments of the submitted
- * text) go to DEBUG only.
+ * only when {@code zia.internal.prompt-size-logging.enabled=true}. Ordered inside the tool-calling loop, just
+ * inside (closer to the model than) {@link FinishReasonAdvisor}: each round of the loop is logged, so a prompt
+ * that grows with tool calls shows up round after round, and an answer cut off by the max-tokens cap is logged
+ * here before {@link FinishReasonAdvisor} fails the call on it. A streamed answer is accumulated and logged once,
+ * when the stream ends, including when it is cut off by that failure. Sizes and counts go to INFO; the tool-call
+ * arguments and the full answer text (fragments of the submitted text, or of a capped/looping answer) go to
+ * DEBUG only.
  */
 class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
 
@@ -39,7 +44,9 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
         PromptStats stats = PromptStats.of(request.prompt().getInstructions());
         logRequest(stats);
         ChatClientResponse response = chain.nextCall(request);
-        logResponse(stats.round(), response);
+        List<String> texts = answerTexts(response);
+        logAnswer(stats.round(), usage(response), finishReason(response), toolCalls(response),
+                texts.stream().mapToInt(String::length).sum(), texts, "");
         return response;
     }
 
@@ -47,11 +54,17 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
     public Flux<ChatClientResponse> adviseStream(ChatClientRequest request, StreamAdvisorChain chain) {
         PromptStats stats = PromptStats.of(request.prompt().getInstructions());
         logRequest(stats);
-        // Usage and finish reason come with the last chunk(s): log only the chunks that carry them.
-        return chain.nextStream(request).doOnNext(response -> {
-            if (usage(response) != null || hasToolCalls(response)) {
-                logResponse(stats.round(), response);
-            }
+        // Text, finish reason and usage come in separate chunks, and a stream cut by the max-tokens cap is cancelled
+        // by FinishReasonAdvisor before its usage chunk arrives: accumulate the chunks and log the answer once, when
+        // the stream ends, however it ends (complete, error or cancel). Logged before the end signal goes downstream
+        // (not in doFinally, which runs after it): the caller never sees the end of the stream before this log.
+        return Flux.defer(() -> {
+            StreamedAnswer answer = new StreamedAnswer();
+            return chain.nextStream(request)
+                    .doOnNext(answer::add)
+                    .doOnComplete(() -> answer.logEnd(stats.round(), SignalType.ON_COMPLETE))
+                    .doOnError(error -> answer.logEnd(stats.round(), SignalType.ON_ERROR))
+                    .doOnCancel(() -> answer.logEnd(stats.round(), SignalType.CANCEL));
         });
     }
 
@@ -63,17 +76,23 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
                 stats.toolCalls(), stats.toolResults(), stats.limitErrors());
     }
 
-    private static void logResponse(int round, ChatClientResponse response) {
-        Usage usage = usage(response);
-        List<AssistantMessage.ToolCall> toolCalls = toolCalls(response);
+    /**
+     * {@code texts} are logged at DEBUG only (empty when the text was not kept); {@code ending} is empty for a call,
+     * {@code ", stream ended by <signal>"} for a stream.
+     */
+    private static void logAnswer(int round, Usage usage, String finishReason, List<AssistantMessage.ToolCall> toolCalls,
+                                  int answerChars, List<String> texts, String ending) {
         log.info("LLM answer round {}: promptTokens={}, completionTokens={}, finishReason={}, {} tool calls requested, "
-                        + "{} answer chars",
+                        + "{} answer chars{}",
                 round,
                 usage != null ? usage.getPromptTokens() : null,
                 usage != null ? usage.getCompletionTokens() : null,
-                finishReason(response), toolCalls.size(), answerChars(response));
+                finishReason, toolCalls.size(), answerChars, ending);
         if (log.isDebugEnabled()) {
             toolCalls.forEach(call -> log.debug("LLM answer round {}: tool call {} {}", round, call.name(), call.arguments()));
+            texts.stream()
+                    .filter(text -> !text.isEmpty())
+                    .forEach(text -> log.debug("LLM answer round {}: answer text: {}", round, text));
         }
     }
 
@@ -84,10 +103,6 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
         }
         Usage usage = chatResponse.getMetadata().getUsage();
         return usage == null || usage.getPromptTokens() == null || usage.getPromptTokens() == 0 ? null : usage;
-    }
-
-    private static boolean hasToolCalls(ChatClientResponse response) {
-        return !toolCalls(response).isEmpty();
     }
 
     private static List<AssistantMessage.ToolCall> toolCalls(ChatClientResponse response) {
@@ -103,21 +118,58 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
                 .map(Generation::getMetadata)
                 .filter(metadata -> metadata != null && metadata.getFinishReason() != null)
                 .map(metadata -> metadata.getFinishReason())
+                .filter(reason -> !reason.isBlank())
                 .findFirst()
                 .orElse(null);
     }
 
-    private static int answerChars(ChatClientResponse response) {
+    private static List<String> answerTexts(ChatClientResponse response) {
         return generations(response).stream()
                 .map(Generation::getOutput)
                 .filter(output -> output != null && output.getText() != null)
-                .mapToInt(output -> output.getText().length())
-                .sum();
+                .map(AssistantMessage::getText)
+                .toList();
     }
 
     private static List<Generation> generations(ChatClientResponse response) {
         ChatResponse chatResponse = response.chatResponse();
         return chatResponse == null ? List.of() : chatResponse.getResults();
+    }
+
+    /**
+     * The chunks of one streamed answer, merged; one instance per subscription, fed in order by the stream. The text
+     * is kept only when DEBUG is enabled (the only level that logs it): at INFO, only its length is counted, so a
+     * stream does not hold a copy of the whole answer.
+     */
+    private static final class StreamedAnswer {
+        private final StringBuilder text = log.isDebugEnabled() ? new StringBuilder() : null;
+        private final List<AssistantMessage.ToolCall> toolCalls = new ArrayList<>();
+        private int answerChars;
+        private Usage usage;
+        private String finishReason;
+
+        void add(ChatClientResponse chunk) {
+            for (String chunkText : answerTexts(chunk)) {
+                answerChars += chunkText.length();
+                if (text != null) {
+                    text.append(chunkText);
+                }
+            }
+            toolCalls.addAll(toolCalls(chunk));
+            Usage chunkUsage = usage(chunk);
+            if (chunkUsage != null) {
+                usage = chunkUsage;
+            }
+            String chunkFinishReason = finishReason(chunk);
+            if (chunkFinishReason != null) {
+                finishReason = chunkFinishReason;
+            }
+        }
+
+        void logEnd(int round, SignalType signal) {
+            List<String> texts = text != null ? List.of(text.toString()) : List.of();
+            logAnswer(round, usage, finishReason, toolCalls, answerChars, texts, ", stream ended by " + signal);
+        }
     }
 
     @Override
@@ -127,8 +179,9 @@ class PromptSizeLoggingAdvisor implements CallAdvisor, StreamAdvisor {
 
     @Override
     public int getOrder() {
-        // Inside the tool-calling loop, just before FinishReasonAdvisor (LOWEST_PRECEDENCE - 1).
-        return Ordered.LOWEST_PRECEDENCE - 2;
+        // Innermost of the diagnostic advisors, just before the model call: logs every response, including
+        // one with finishReason=length, before FinishReasonAdvisor (LOWEST_PRECEDENCE - 2) can throw on it.
+        return Ordered.LOWEST_PRECEDENCE - 1;
     }
 
     /**

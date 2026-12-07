@@ -48,7 +48,8 @@ class PageClassifier {
             OTHER for a blank page, a separator or an unreadable page.
             - "documentType": generic type of the document the page belongs to.
             - "evidence": short text printed on the page that justifies the role (title, recipient...).
-            - "confidence": your confidence, between 0 and 1, in "documentRole".
+            - "confidence": your confidence in "documentRole": "high" when the page clearly shows it, "medium" \
+            when it is inferred from the context (previous pages, layout), "low" when it is a guess.
             The page numbering of the file is technical and may differ from the numbering printed on the page.
             """;
 
@@ -181,11 +182,7 @@ class PageClassifier {
         if (formId != null && formId.length() > PageClassification.MAX_FORM_ID_LENGTH) {
             formId = null;
         }
-        Double confidence = null;
-        JsonNode confidenceNode = root.get(CONFIDENCE);
-        if (confidenceNode != null && confidenceNode.isNumber()) {
-            confidence = Math.clamp(confidenceNode.asDouble(), 0.0, 1.0);
-        }
+        Double confidence = ConfidenceLevel.toScore(root.get(CONFIDENCE));
         PageClassification classification = new PageClassification(page, role,
                 enumOrNull(DocumentType.class, root.get(DOCUMENT_TYPE)), formId, confidence,
                 textOrNull(root.get(EVIDENCE)));
@@ -207,9 +204,15 @@ class PageClassifier {
         properties.set(DOCUMENT_ROLE, enumSchema(DocumentRole.values(), false));
         properties.set(DOCUMENT_TYPE, enumSchema(DocumentType.values(), true));
         properties.set(EVIDENCE, nullable("string", "Text printed on the page that justifies the role"));
-        ObjectNode confidence = properties.putObject(CONFIDENCE);
-        confidence.put("type", "number");
-        confidence.put("description", "Confidence between 0 and 1");
+        ObjectNode confidence = NODES.objectNode();
+        confidence.put("type", "string");
+        ArrayNode levels = confidence.putArray("enum");
+        for (ConfidenceLevel level : ConfidenceLevel.values()) {
+            levels.add(level.label());
+        }
+        confidence.put("description", "Confidence in documentRole: high (clearly shown), medium (inferred), "
+                + "low (guess)");
+        properties.set(CONFIDENCE, confidence);
         ObjectNode schema = NODES.objectNode();
         schema.put("type", "object");
         schema.set("properties", properties);

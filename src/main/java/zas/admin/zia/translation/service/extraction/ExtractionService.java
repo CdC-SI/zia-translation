@@ -9,6 +9,7 @@ import org.springframework.util.unit.DataSize;
 import org.springframework.web.multipart.MultipartFile;
 import zas.admin.zia.translation.service.InvalidDocumentException;
 import zas.admin.zia.translation.service.image.PixelBudget;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
 import zas.admin.zia.translation.service.parser.DocumentParserResolver;
@@ -40,6 +41,7 @@ public class ExtractionService {
     private final PageClassifier pageClassifier;
     private final DocumentParserResolver parserResolver;
     private final Executor executor;
+    private final DocumentMemoryBudget memoryBudget;
     private final long maxFileSizeBytes;
     private final int maxPages;
     private final int maxImagesPerCall;
@@ -51,6 +53,7 @@ public class ExtractionService {
             PageClassifier pageClassifier,
             List<DocumentParser> parsers,
             @Qualifier("translationTaskExecutor") Executor executor,
+            DocumentMemoryBudget memoryBudget,
             @Value("${zia.translation.pdf.max-file-size}") DataSize maxFileSize,
             @Value("${zia.extraction.max-pages:20}") int maxPages,
             @Value("${zia.extraction.max-images-per-call:4}") int maxImagesPerCall) {
@@ -63,6 +66,7 @@ public class ExtractionService {
         this.pageClassifier = pageClassifier;
         this.parserResolver = new DocumentParserResolver(parsers);
         this.executor = executor;
+        this.memoryBudget = memoryBudget;
         this.maxFileSizeBytes = maxFileSize.toBytes();
         this.maxPages = maxPages;
         this.maxImagesPerCall = maxImagesPerCall;
@@ -84,8 +88,8 @@ public class ExtractionService {
 
         ExtractionJobStore.Submission submission;
         try {
-            submission = jobStore.submit(idempotencyKey, created -> executor.execute(() ->
-                    process(created.jobId(), document, parser, request)));
+            // only a new job reserves memory: a resubmission of a known key returns the existing job
+            submission = jobStore.submit(idempotencyKey, created -> admit(created, document, parser, request));
         } catch (RejectedExecutionException ex) {
             throw new ExtractionCapacityExceededException("Too many extractions in progress, retry later.", ex);
         }
@@ -98,6 +102,30 @@ public class ExtractionService {
                 job.jobId(), sanitize(request.documentId()), request.profile(),
                 request.fields().size(), request.collections().size());
         return ExtractionJobResponse.of(job);
+    }
+
+    /**
+     * Queues the processing of a new job, its document counted in the shared {@link DocumentMemoryBudget} until the
+     * job ends. Throws (the job store then forgets the job) when the budget or the executor is full.
+     */
+    private void admit(ExtractionJob job, byte[] document, DocumentParser parser, ExtractionRequest request) {
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(document.length).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected extraction of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), document.length);
+            return new ExtractionCapacityExceededException("Too many documents waiting, retry later.");
+        });
+        try {
+            executor.execute(() -> {
+                try {
+                    process(job.jobId(), document, parser, request);
+                } finally {
+                    reservation.release();
+                }
+            });
+        } catch (RuntimeException ex) {
+            reservation.release();
+            throw ex;
+        }
     }
 
     public Optional<ExtractionJobResponse> find(String jobId) {
@@ -348,6 +376,10 @@ public class ExtractionService {
     }
 
     public static final class ExtractionCapacityExceededException extends RuntimeException {
+        public ExtractionCapacityExceededException(String message) {
+            super(message);
+        }
+
         public ExtractionCapacityExceededException(String message, Throwable cause) {
             super(message, cause);
         }
