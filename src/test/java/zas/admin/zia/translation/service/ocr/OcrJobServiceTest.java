@@ -288,6 +288,42 @@ class OcrJobServiceTest {
     }
 
     @Test
+    void process_readableDocumentWithCloseFailure_preservesSucceededOutcome() throws IOException {
+        OcrJobService service = service(20);
+        doAnswer(invocation -> {
+            FakePages pages = open(5, Set.of());
+            if (opened.size() == 2) {
+                pages.closeFailure = new IOException("close failed");
+            }
+            return pages;
+        }).when(pdfParser).open(any());
+
+        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2)));
+
+        assertThat(done.status()).isEqualTo(OcrStatus.SUCCEEDED);
+        assertThat(done.pages()).extracting(OcrPage::page).containsExactly(1, 2);
+        assertThat(done.failedPages()).isEmpty();
+    }
+
+    @Test
+    void process_readableDocumentWithRuntimeCloseFailure_preservesSucceededOutcome() throws IOException {
+        OcrJobService service = service(20);
+        doAnswer(invocation -> {
+            FakePages pages = open(5, Set.of());
+            if (opened.size() == 2) {
+                pages.closeFailure = new IllegalStateException("close failed");
+            }
+            return pages;
+        }).when(pdfParser).open(any());
+
+        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2)));
+
+        assertThat(done.status()).isEqualTo(OcrStatus.SUCCEEDED);
+        assertThat(done.pages()).extracting(OcrPage::page).containsExactly(1, 2);
+        assertThat(done.failedPages()).isEmpty();
+    }
+
+    @Test
     void process_unexpectedError_failsTheJob() throws IOException {
         OcrJobService service = service(20);
         OcrJobResponse submitted = service.submit(pdf(PDF), List.of(1));
@@ -316,6 +352,7 @@ class OcrJobServiceTest {
         private final Set<Integer> brokenPages;
         private final List<Integer> rendered = new ArrayList<>();
         private boolean closed;
+        private Exception closeFailure;
 
         FakePages(int pageCount, Set<Integer> brokenPages) {
             this.pageCount = pageCount;
@@ -348,8 +385,14 @@ class OcrJobServiceTest {
         }
 
         @Override
-        public void close() {
+        public void close() throws IOException {
             closed = true;
+            if (closeFailure instanceof IOException ex) {
+                throw ex;
+            }
+            if (closeFailure instanceof RuntimeException ex) {
+                throw ex;
+            }
         }
     }
 }

@@ -139,14 +139,24 @@ public class OcrJobService {
             jobStore.update(jobId, job -> job.succeeded(Instant.now()));
             log.info("OCR job {} succeeded: {} of {} pages read", jobId, read, selected.size());
         } catch (IOException ex) {
+            if (isTerminal(jobId)) {
+                return;
+            }
             log.warn("OCR job {}: document cannot be opened ({})", jobId, ex.getClass().getSimpleName());
             selected.forEach(page -> jobStore.update(jobId, job -> job.pageFailed(page)));
             failUnreadable(jobId);
         } catch (RuntimeException ex) {
+            if (isTerminal(jobId)) {
+                return;
+            }
             log.error("OCR job {} failed", jobId, ex);
             jobStore.update(jobId, job -> job.failed(
                     new OcrError(OcrError.INTERNAL_ERROR, "Unexpected OCR error."), Instant.now()));
         }
+    }
+
+    private boolean isTerminal(String jobId) {
+        return jobStore.findById(jobId).map(job -> job.completedAt() != null).orElse(false);
     }
 
     private void failUnreadable(String jobId) {
