@@ -34,6 +34,9 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(TranslationProcessingException.class)
     ResponseEntity<ErrorResponse> handleTranslationProcessing(TranslationProcessingException ex) {
+        // The response only carries the generic message: log the cause (e.g. IncompleteGenerationException when
+        // the model hit its max-tokens cap), or a 422 cannot be diagnosed.
+        log.warn("Translation processing failed: {}", ex.getMessage(), ex);
         return buildResponse(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
     }
 
