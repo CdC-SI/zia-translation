@@ -5,20 +5,24 @@ import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.util.unit.DataSize;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
+import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
+import zas.admin.zia.translation.service.parser.PageLayout;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.*;
 
 class OcrJobServiceTest {
@@ -27,7 +31,9 @@ class OcrJobServiceTest {
     private static final byte[] PNG = {(byte) 0x89, 'P', 'N', 'G', 13, 10, 26, 10};
 
     private final List<Runnable> scheduled = new ArrayList<>();
+    private final List<FakePages> opened = new ArrayList<>();
     private Executor executor = scheduled::add;
+    private DocumentMemoryBudget memoryBudget = new DocumentMemoryBudget(DataSize.ofKilobytes(1), DataSize.ofKilobytes(1));
     private OcrJobStore jobStore;
     private OcrExtractionService ocr;
     private DocumentParser pdfParser;
@@ -39,24 +45,26 @@ class OcrJobServiceTest {
         ocr = mock(OcrExtractionService.class);
         pdfParser = mock(DocumentParser.class);
         when(pdfParser.supportedMimeTypes()).thenReturn(List.of("application/pdf"));
-        when(pdfParser.pageCount(any())).thenReturn(5);
-        when(pdfParser.renderSelectedPages(any(), anyList())).thenAnswer(invocation -> {
-            List<Integer> pages = invocation.getArgument(1);
-            return pages.stream().map(page -> new byte[]{page.byteValue()}).toList();
-        });
+        when(pdfParser.open(any())).thenAnswer(invocation -> open(5, Set.of()));
         imageParser = mock(DocumentParser.class);
         when(imageParser.supportedMimeTypes()).thenReturn(List.of("image/png"));
-        when(imageParser.pageCount(any())).thenReturn(1);
-        when(imageParser.renderSelectedPages(any(), anyList())).thenReturn(List.of(PNG));
-        when(ocr.extractPageText(any())).thenAnswer(invocation -> {
-            byte[] image = invocation.getArgument(0);
-            return "# Page " + image[0];
-        });
+        when(imageParser.open(any())).thenAnswer(invocation -> open(1, Set.of()));
+        when(ocr.extractPageText(any())).thenAnswer(invocation -> "# Page " + pageOf(invocation.getArgument(0)));
+    }
+
+    private FakePages open(int pageCount, Set<Integer> brokenPages) {
+        FakePages pages = new FakePages(pageCount, brokenPages);
+        opened.add(pages);
+        return pages;
+    }
+
+    private static int pageOf(BufferedImage image) {
+        return image.getRGB(0, 0) & 0xFFFFFF;
     }
 
     private OcrJobService service(int maxPages) {
-        return new OcrJobService(jobStore, ocr, List.of(pdfParser, imageParser), executor, DataSize.ofKilobytes(1),
-                maxPages);
+        return new OcrJobService(jobStore, ocr, List.of(pdfParser, imageParser), memoryBudget, executor,
+                DataSize.ofKilobytes(1), maxPages);
     }
 
     private static MockMultipartFile pdf(byte[] bytes) {
@@ -86,6 +94,7 @@ class OcrJobServiceTest {
         assertThat(done.pages().get(2).markdown()).isEqualTo("# Page 3");
         assertThat(done.failedPages()).isEmpty();
         assertThat(done.error()).isNull();
+        assertThat(opened).allMatch(FakePages::isClosed);
     }
 
     @Test
@@ -101,7 +110,7 @@ class OcrJobServiceTest {
                 "Page 9 ignored: the document has 5 pages");
         OcrJobResponse done = runAll(service, submitted);
         assertThat(done.pages()).extracting(OcrPage::markdown).containsExactly("# Page 2", "# Page 4");
-        verify(pdfParser).renderSelectedPages(PDF, List.of(2, 4));
+        assertThat(opened.getLast().rendered).containsExactly(1, 3);
     }
 
     @Test
@@ -114,7 +123,7 @@ class OcrJobServiceTest {
 
     @Test
     void submit_hugeDocumentWithoutPages_selectsOnlyMaxPages() throws IOException {
-        when(pdfParser.pageCount(any())).thenReturn(Integer.MAX_VALUE);
+        doAnswer(invocation -> open(Integer.MAX_VALUE, Set.of())).when(pdfParser).open(any());
 
         OcrJobResponse submitted = service(2).submit(pdf(PDF), null);
 
@@ -130,23 +139,22 @@ class OcrJobServiceTest {
         OcrJobResponse submitted = service.submit(new MockMultipartFile("file", "scan.png", "image/png", PNG), null);
 
         assertThat(submitted.pageCount()).isEqualTo(1);
-        assertThat(runAll(service, submitted).pages()).containsExactly(new OcrPage(1, "# Page -119"));
+        assertThat(runAll(service, submitted).pages()).containsExactly(new OcrPage(1, "# Page 1"));
     }
 
     @Test
     void submit_invalidDocuments_areRejected() throws IOException {
         OcrJobService service = service(20);
-        when(pdfParser.pageCount(PDF)).thenReturn(5);
         byte[] broken = "%PDF-broken".getBytes(StandardCharsets.US_ASCII);
         byte[] empty = "%PDF-empty".getBytes(StandardCharsets.US_ASCII);
-        when(pdfParser.pageCount(broken)).thenThrow(new IOException("broken"));
-        when(pdfParser.pageCount(empty)).thenReturn(0);
+        doThrow(new IOException("broken")).when(pdfParser).open(broken);
+        doAnswer(invocation -> open(0, Set.of())).when(pdfParser).open(empty);
 
         assertThatThrownBy(() -> service.submit(null, null)).isInstanceOf(InvalidDocumentException.class);
         assertThatThrownBy(() -> service.submit(pdf(new byte[0]), null)).isInstanceOf(InvalidDocumentException.class);
         assertThatThrownBy(() -> service.submit(pdf("not a pdf".getBytes(StandardCharsets.US_ASCII)), null))
                 .isInstanceOf(InvalidDocumentException.class)
-                .hasMessageContaining("Unsupported document type");
+                .hasMessageContaining("Unsupported document format");
         assertThatThrownBy(() -> service.submit(pdf(broken), null))
                 .isInstanceOf(InvalidDocumentException.class)
                 .hasMessage("The document cannot be read.");
@@ -159,10 +167,12 @@ class OcrJobServiceTest {
         assertThatThrownBy(() -> service.submit(pdf(new byte[2048]), null))
                 .isInstanceOf(OcrJobService.DocumentTooLargeException.class);
         assertThat(scheduled).isEmpty();
+        assertThat(opened).allMatch(FakePages::isClosed);
+        assertThat(memoryBudget.reservedBytes()).isZero();
     }
 
     @Test
-    void submit_executorFull_forgetsTheJobAndThrows() {
+    void submit_executorFull_forgetsTheJobReleasesTheBudgetAndThrows() {
         executor = command -> {
             throw new RejectedExecutionException("full");
         };
@@ -171,6 +181,23 @@ class OcrJobServiceTest {
         assertThatThrownBy(() -> service.submit(pdf(PDF), null))
                 .isInstanceOf(OcrJobService.OcrCapacityExceededException.class);
         assertThat(jobStore.findExpired(java.time.Duration.ZERO, java.time.Instant.MAX)).isEmpty();
+        assertThat(memoryBudget.reservedBytes()).isZero();
+    }
+
+    @Test
+    void submit_documentCountedInTheMemoryBudgetUntilTheJobEnds() throws IOException {
+        memoryBudget = new DocumentMemoryBudget(DataSize.ofBytes(PDF.length + 10L), DataSize.ofBytes(10));
+        OcrJobService service = service(20);
+
+        OcrJobResponse submitted = service.submit(pdf(PDF), List.of(1));
+
+        assertThat(memoryBudget.reservedBytes()).isEqualTo(PDF.length);
+        assertThatThrownBy(() -> service.submit(pdf(PDF), List.of(1)))
+                .isInstanceOf(OcrJobService.OcrCapacityExceededException.class)
+                .hasMessage("Too many documents waiting, retry later.");
+        assertThat(scheduled).hasSize(1);
+        assertThat(runAll(service, submitted).status()).isEqualTo(OcrStatus.SUCCEEDED);
+        assertThat(memoryBudget.reservedBytes()).isZero();
     }
 
     @Test
@@ -180,8 +207,7 @@ class OcrJobServiceTest {
         List<OcrJobResponse> seen = new ArrayList<>();
         doAnswer(invocation -> {
             seen.add(service.find(submitted.jobId()).orElseThrow());
-            byte[] image = invocation.getArgument(0);
-            return "# Page " + image[0];
+            return "# Page " + pageOf(invocation.getArgument(0));
         }).when(ocr).extractPageText(any());
 
         runAll(service, submitted);
@@ -195,11 +221,11 @@ class OcrJobServiceTest {
     void process_failedPage_isReportedAndOthersAreRead() throws IOException {
         OcrJobService service = service(20);
         doAnswer(invocation -> {
-            byte[] image = invocation.getArgument(0);
-            if (image[0] == 2) {
+            int page = pageOf(invocation.getArgument(0));
+            if (page == 2) {
                 throw new IllegalStateException("model down");
             }
-            return "# Page " + image[0];
+            return "# Page " + page;
         }).when(ocr).extractPageText(any());
 
         OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2, 3)));
@@ -222,11 +248,12 @@ class OcrJobServiceTest {
     }
 
     @Test
-    void process_unreadableDocument_failsTheJob() throws IOException {
+    void process_documentThatCannotBeOpened_failsTheJob() throws IOException {
         OcrJobService service = service(20);
-        when(pdfParser.renderSelectedPages(any(), anyList())).thenThrow(new IOException("corrupted"));
+        OcrJobResponse submitted = service.submit(pdf(PDF), null);
+        doThrow(new IOException("corrupted")).when(pdfParser).open(any());
 
-        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), null));
+        OcrJobResponse done = runAll(service, submitted);
 
         assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
         assertThat(done.error().code()).isEqualTo(OcrError.UNREADABLE_DOCUMENT);
@@ -235,30 +262,38 @@ class OcrJobServiceTest {
     }
 
     @Test
-    void process_brokenPage_isRenderedAloneAndReportedAsFailed() throws IOException {
+    void process_noPageRendered_failsTheJobAsUnreadable() throws IOException {
         OcrJobService service = service(20);
-        doAnswer(invocation -> {
-            List<Integer> pages = invocation.getArgument(1);
-            if (pages.contains(2)) {
-                throw new IOException("broken page");
-            }
-            return pages.stream().map(page -> new byte[]{page.byteValue()}).toList();
-        }).when(pdfParser).renderSelectedPages(any(), anyList());
+        doAnswer(invocation -> open(5, Set.of(1, 2, 3, 4, 5))).when(pdfParser).open(any());
+
+        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2)));
+
+        assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
+        assertThat(done.error().code()).isEqualTo(OcrError.UNREADABLE_DOCUMENT);
+        assertThat(done.failedPages()).containsExactly(1, 2);
+        verifyNoInteractions(ocr);
+        assertThat(opened).allMatch(FakePages::isClosed);
+    }
+
+    @Test
+    void process_brokenPage_isReportedAsFailedAndOthersAreRead() throws IOException {
+        OcrJobService service = service(20);
+        doAnswer(invocation -> open(5, Set.of(2))).when(pdfParser).open(any());
 
         OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1, 2, 3)));
 
         assertThat(done.status()).isEqualTo(OcrStatus.SUCCEEDED);
         assertThat(done.pages()).extracting(OcrPage::markdown).containsExactly("# Page 1", "# Page 3");
         assertThat(done.failedPages()).containsExactly(2);
-        verify(pdfParser).renderSelectedPages(PDF, List.of(2));
     }
 
     @Test
     void process_unexpectedError_failsTheJob() throws IOException {
         OcrJobService service = service(20);
-        when(pdfParser.renderSelectedPages(any(), anyList())).thenReturn(List.of());
+        OcrJobResponse submitted = service.submit(pdf(PDF), List.of(1));
+        doThrow(new IllegalStateException("bug")).when(pdfParser).open(any());
 
-        OcrJobResponse done = runAll(service, service.submit(pdf(PDF), List.of(1)));
+        OcrJobResponse done = runAll(service, submitted);
 
         assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
         assertThat(done.error().code()).isEqualTo(OcrError.INTERNAL_ERROR);
@@ -272,5 +307,49 @@ class OcrJobServiceTest {
     @Test
     void find_unknownJob_isEmpty() {
         assertThat(service(20).find("unknown")).isEmpty();
+    }
+
+    /** Opened document whose page images carry their page number (1-based) as RGB value. */
+    private static final class FakePages implements DocumentPages {
+
+        private final int pageCount;
+        private final Set<Integer> brokenPages;
+        private final List<Integer> rendered = new ArrayList<>();
+        private boolean closed;
+
+        FakePages(int pageCount, Set<Integer> brokenPages) {
+            this.pageCount = pageCount;
+            this.brokenPages = brokenPages;
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        @Override
+        public int pageCount() {
+            return pageCount;
+        }
+
+        @Override
+        public PageLayout layout(int index) {
+            return new PageLayout(595f, 842f);
+        }
+
+        @Override
+        public BufferedImage render(int index) throws IOException {
+            rendered.add(index);
+            if (brokenPages.contains(index + 1)) {
+                throw new IOException("broken page");
+            }
+            BufferedImage image = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
+            image.setRGB(0, 0, index + 1);
+            return image;
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
     }
 }

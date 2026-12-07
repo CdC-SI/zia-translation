@@ -1,5 +1,22 @@
 package zas.admin.zia.translation.service;
 
+import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -8,6 +25,7 @@ import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
+
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Scheduler;
@@ -15,6 +33,7 @@ import reactor.core.scheduler.Schedulers;
 import zas.admin.zia.translation.service.dto.TranslationJobResponse;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.image.ImagePreprocessingException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.job.JobOutputFormat;
 import zas.admin.zia.translation.service.job.JobStatus;
 import zas.admin.zia.translation.service.job.TranslationJob;
@@ -23,20 +42,13 @@ import zas.admin.zia.translation.service.language.TargetLanguage;
 import zas.admin.zia.translation.service.language.TargetLanguageResolver;
 import zas.admin.zia.translation.service.llm.TextTranslationService;
 import zas.admin.zia.translation.service.ocr.OcrExtractionService;
+import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
+import zas.admin.zia.translation.service.parser.DocumentParserResolver;
 import zas.admin.zia.translation.service.parser.PageLayout;
 import zas.admin.zia.translation.service.pdf.PdfGenerationService;
 import zas.admin.zia.translation.service.storage.MarkdownStorageService;
 import zas.admin.zia.translation.service.storage.PdfStorageService;
-
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.Executor;
 
 @Service
 public class TranslationService {
@@ -47,10 +59,7 @@ public class TranslationService {
     private static final String MARKDOWN_PAGE_SEPARATOR = "\n\n<div style=\"page-break-after: always;\"></div>\n\n";
     private static final MediaType MARKDOWN_MEDIA_TYPE = new MediaType("text", "markdown");
 
-    private static final String PDF_MIME_TYPE = "application/pdf";
-    private static final byte[] PDF_MAGIC = {'%', 'P', 'D', 'F'};
-
-    private final Map<String, DocumentParser> parsersByMimeType;
+    private final DocumentParserResolver parserResolver;
     private final OcrExtractionService ocrService;
     private final TextTranslationService textTranslationService;
     private final PdfGenerationService pdfGenerationService;
@@ -59,10 +68,12 @@ public class TranslationService {
     private final MarkdownStorageService markdownStorageService;
     private final TargetLanguageResolver targetLanguageResolver;
     private final Executor translationTaskExecutor;
+    private final DocumentMemoryBudget memoryBudget;
     private final Scheduler translationScheduler;
     private final TranslationStrategy defaultStrategy;
     private final long maxFileSizeBytes;
     private final int maxTextLength;
+    private final int pagesInFlight;
 
     TranslationService(
             List<DocumentParser> parsers,
@@ -74,11 +85,16 @@ public class TranslationService {
             MarkdownStorageService markdownStorageService,
             TargetLanguageResolver targetLanguageResolver,
             @Qualifier("translationTaskExecutor") Executor translationTaskExecutor,
+            DocumentMemoryBudget memoryBudget,
             @Value("${zia.translation.strategy}") String strategy,
             @Value("${zia.translation.pdf.max-file-size}") String maxFileSize,
-            @Value("${zia.translation.text.max-length}") int maxTextLength) {
+            @Value("${zia.translation.text.max-length}") int maxTextLength,
+            @Value("${zia.translation.pages-in-flight:4}") int pagesInFlight) {
+        if (pagesInFlight < 1) {
+            throw new IllegalArgumentException("zia.translation.pages-in-flight must be >= 1");
+        }
 
-        this.parsersByMimeType = buildParsersByMimeType(parsers);
+        this.parserResolver = new DocumentParserResolver(parsers);
         this.ocrService = ocrService;
         this.textTranslationService = textTranslationService;
         this.pdfGenerationService = pdfGenerationService;
@@ -87,21 +103,22 @@ public class TranslationService {
         this.markdownStorageService = markdownStorageService;
         this.targetLanguageResolver = targetLanguageResolver;
         this.translationTaskExecutor = translationTaskExecutor;
+        this.memoryBudget = memoryBudget;
         this.translationScheduler = Schedulers.fromExecutor(translationTaskExecutor);
         this.defaultStrategy = TranslationStrategy.fromString(strategy);
         this.maxFileSizeBytes = parseSize(maxFileSize);
         this.maxTextLength = maxTextLength;
+        this.pagesInFlight = pagesInFlight;
     }
 
     public TranslationJobResponse submitPdfTranslation(MultipartFile file, String targetLanguage, TranslationStrategy strategy) throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         byte[] bytes = validateAndRead(file);
-        DocumentParser parser = resolveParser(file, bytes);
-
-        TranslationJob job = translationJobStore.createPendingJob(JobOutputFormat.PDF);
+        DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        CompletableFuture.runAsync(() -> processPdfJob(job.jobId(), parser, bytes, language, resolvedStrategy), translationTaskExecutor);
+        TranslationJob job = submitJob(JobOutputFormat.PDF, bytes.length,
+                jobId -> processPdfJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
     }
@@ -109,14 +126,48 @@ public class TranslationService {
     public TranslationJobResponse submitMarkdownTranslation(MultipartFile file, String targetLanguage, TranslationStrategy strategy) throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         byte[] bytes = validateAndRead(file);
-        DocumentParser parser = resolveParser(file, bytes);
-
-        TranslationJob job = translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN);
+        DocumentParser parser = parserResolver.resolve(bytes);
 
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        CompletableFuture.runAsync(() -> processMarkdownJob(job.jobId(), parser, bytes, language, resolvedStrategy), translationTaskExecutor);
+        TranslationJob job = submitJob(JobOutputFormat.MARKDOWN, bytes.length,
+                jobId -> processMarkdownJob(jobId, parser, bytes, language, resolvedStrategy));
 
         return toResponse(job);
+    }
+
+    /**
+     * Creates the job and queues its processing as one step. The document's bytes are counted in the shared
+     * {@link DocumentMemoryBudget} until the job ends. When the budget or the executor is full, no job is left behind
+     * and the caller gets a {@link TranslationCapacityExceededException} (HTTP 429) instead of a job stuck in PENDING.
+     */
+    private TranslationJob submitJob(JobOutputFormat outputFormat, long documentBytes, Consumer<String> processing) {
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(documentBytes).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected {} job of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), outputFormat, documentBytes);
+            return new TranslationCapacityExceededException("Too many documents waiting, retry later.");
+        });
+        TranslationJob job;
+        try {
+            job = translationJobStore.createPendingJob(outputFormat);
+        } catch (RuntimeException exception) {
+            reservation.release();
+            throw exception;
+        }
+        try {
+            translationTaskExecutor.execute(() -> {
+                try {
+                    processing.accept(job.jobId());
+                } finally {
+                    reservation.release();
+                }
+            });
+        } catch (RejectedExecutionException exception) {
+            reservation.release();
+            translationJobStore.delete(job.jobId());
+            log.warn("Translation queue full, rejected {} job", outputFormat);
+            throw new TranslationCapacityExceededException("Too many translations in progress, retry later.", exception);
+        }
+        return job;
     }
 
     public Optional<TranslationJobResponse> getJobStatusResponse(String jobId) {
@@ -138,26 +189,33 @@ public class TranslationService {
         });
     }
 
-    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy) {
+    public Flux<TranslationStreamEvent> translateToTextStream(MultipartFile file, String targetLanguage, TranslationStrategy strategy)
+            throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         TranslationStrategy resolvedStrategy = resolveStrategy(strategy);
-        return Mono.fromCallable(() -> extractPages(file))
-                .subscribeOn(translationScheduler)
-                .flatMapMany(pages -> Flux.range(0, pages.size())
-                        .concatMap(index -> streamPageTranslation(pages.get(index), language, index + 1, resolvedStrategy)));
+        byte[] bytes = validateAndRead(file);
+        DocumentParser parser = parserResolver.resolve(bytes);
+        // the document is opened once and closed when the stream completes, fails or is cancelled
+        return Flux.using(
+                () -> openPages(parser, bytes),
+                pages -> Flux.range(0, pages.pageCount())
+                        .concatMap(index -> streamPageTranslation(pages, index, language, resolvedStrategy)),
+                TranslationService::closeQuietly)
+                .subscribeOn(translationScheduler);
     }
 
-    private Flux<TranslationStreamEvent> streamPageTranslation(byte[] page, TargetLanguage targetLanguage, int pageNumber, TranslationStrategy strategy) {
+    private Flux<TranslationStreamEvent> streamPageTranslation(DocumentPages pages, int index, TargetLanguage targetLanguage, TranslationStrategy strategy) {
+        int pageNumber = index + 1;
         return Flux.defer(() -> {
             Flux<String> tokenStream;
             if (strategy == TranslationStrategy.SINGLE) {
                 tokenStream = Mono.fromCallable(() ->
-                                textTranslationService.translatePageSingleStrategyStream(page, targetLanguage))
-                        .subscribeOn(translationScheduler)
+                                textTranslationService.translatePageSingleStrategyStream(renderPage(pages, index), targetLanguage))
+                        .subscribeOn(Schedulers.boundedElastic())
                         .flatMapMany(stream -> stream);
             } else {
-                tokenStream = Mono.fromCallable(() -> ocrService.extractText(List.of(page)).getFirst())
-                        .subscribeOn(translationScheduler)
+                tokenStream = Mono.fromCallable(() -> ocrService.extractText(renderPage(pages, index)))
+                        .subscribeOn(Schedulers.boundedElastic())
                         .flatMapMany(extractedText -> textTranslationService.translatePageStream(extractedText, targetLanguage));
             }
 
@@ -174,7 +232,9 @@ public class TranslationService {
 
     public List<String> translateToText(MultipartFile file, String targetLanguage) throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
-        return translatePages(extractPages(file), language, false);
+        try (DocumentPages pages = openPages(file)) {
+            return translatePages(pages, language, false, defaultStrategy);
+        }
     }
 
     public String translatePlainText(String text, String targetLanguage) {
@@ -189,25 +249,17 @@ public class TranslationService {
 
     public byte[] translateToPdf(MultipartFile file, String targetLanguage) throws IOException {
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
-        byte[] bytes = validateAndRead(file);
-        DocumentParser parser = resolveParser(file, bytes);
-        List<PageLayout> pageLayouts;
-        List<byte[]> pages;
-        try {
-            pageLayouts = parser.extractPageLayouts(bytes);
-            pages = parser.renderPages(bytes);
-        } catch (IOException exception) {
-            throw new InvalidDocumentException("Document is invalid or cannot be parsed.", exception);
+        try (DocumentPages pages = openPages(file)) {
+            List<PageLayout> pageLayouts = layouts(pages);
+            List<String> translatedPages = translatePages(pages, language, true, defaultStrategy);
+            return pdfGenerationService.generatePdf(translatedPages, pageLayouts, language);
         }
-        List<String> translatedPages = translatePages(pages, language, true);
-        return pdfGenerationService.generatePdf(translatedPages, pageLayouts, language);
     }
 
     private void processPdfJob(String jobId, DocumentParser parser, byte[] bytes, TargetLanguage targetLanguage, TranslationStrategy strategy) {
         translationJobStore.markProcessing(jobId);
-        try {
-            List<PageLayout> pageLayouts = parser.extractPageLayouts(bytes);
-            List<byte[]> pages = parser.renderPages(bytes);
+        try (DocumentPages pages = parser.open(bytes)) {
+            List<PageLayout> pageLayouts = layouts(pages);
             List<String> translatedPages = translatePages(pages, targetLanguage, true, strategy);
             byte[] generatedPdf = pdfGenerationService.generatePdf(translatedPages, pageLayouts, targetLanguage);
             pdfStorageService.store(jobId, generatedPdf);
@@ -215,13 +267,17 @@ public class TranslationService {
         } catch (Exception exception) {
             log.error("PDF translation job failed for jobId={}", jobId, exception);
             translationJobStore.markFailed(jobId, PDF_TRANSLATION_FAILED_MESSAGE);
+        } catch (Error error) {
+            // e.g. OutOfMemoryError: the job must still end, otherwise it stays PROCESSING forever
+            log.error("PDF translation job failed for jobId={}", jobId, error);
+            translationJobStore.markFailed(jobId, PDF_TRANSLATION_FAILED_MESSAGE);
+            throw error;
         }
     }
 
     private void processMarkdownJob(String jobId, DocumentParser parser, byte[] bytes, TargetLanguage targetLanguage, TranslationStrategy strategy) {
         translationJobStore.markProcessing(jobId);
-        try {
-            List<byte[]> pages = parser.renderPages(bytes);
+        try (DocumentPages pages = parser.open(bytes)) {
             List<String> translatedPages = translatePages(pages, targetLanguage, true, strategy);
             String mergedMarkdown = mergeMarkdownPages(translatedPages);
             markdownStorageService.store(jobId, mergedMarkdown.getBytes(StandardCharsets.UTF_8));
@@ -229,6 +285,11 @@ public class TranslationService {
         } catch (Exception exception) {
             log.error("Markdown translation job failed for jobId={}", jobId, exception);
             translationJobStore.markFailed(jobId, MARKDOWN_TRANSLATION_FAILED_MESSAGE);
+        } catch (Error error) {
+            // e.g. OutOfMemoryError: the job must still end, otherwise it stays PROCESSING forever
+            log.error("Markdown translation job failed for jobId={}", jobId, error);
+            translationJobStore.markFailed(jobId, MARKDOWN_TRANSLATION_FAILED_MESSAGE);
+            throw error;
         }
     }
 
@@ -236,17 +297,60 @@ public class TranslationService {
         return String.join(MARKDOWN_PAGE_SEPARATOR, pages);
     }
 
-    private List<String> translatePages(List<byte[]> pages, TargetLanguage targetLanguage, boolean renderAsMarkdown) {
-        return translatePages(pages, targetLanguage, renderAsMarkdown, defaultStrategy);
+    /**
+     * Translates up to {@code pagesInFlight} pages at the same time, on virtual threads (never on the job pool: a job
+     * waiting for page tasks queued behind other jobs would deadlock). Each page is rendered just before its model
+     * call, so at most {@code pagesInFlight} page images are in memory. The model server load is capped across all
+     * jobs by the ConcurrencyLimitAdvisor of the chat clients.
+     * <p>
+     * The first failing page fails the whole document: no page is started after it, the running ones are
+     * interrupted, and the method returns only once they have all stopped (no model call outlives the job).
+     */
+    private List<String> translatePages(DocumentPages pages, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
+        int pageCount = pages.pageCount();
+        String[] translated = new String[pageCount];
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Semaphore slots = new Semaphore(pagesInFlight);
+        List<Future<?>> tasks = new CopyOnWriteArrayList<>();
+        try (ExecutorService pageExecutor = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int index = 0; index < pageCount && failure.get() == null; index++) {
+                slots.acquireUninterruptibly();
+                int page = index;
+                tasks.add(pageExecutor.submit(() -> {
+                    try {
+                        if (failure.get() == null) {
+                            translated[page] = translatePage(renderPage(pages, page), targetLanguage, renderAsMarkdown, strategy);
+                        }
+                    } catch (Throwable pageFailure) {
+                        if (failure.compareAndSet(null, pageFailure)) {
+                            tasks.forEach(task -> task.cancel(true));
+                        }
+                    } finally {
+                        slots.release();
+                    }
+                }));
+            }
+        }   // close() waits for every page task to end
+        Throwable firstFailure = failure.get();
+        if (firstFailure instanceof RuntimeException runtimeException) {
+            throw runtimeException;
+        }
+        if (firstFailure instanceof Error error) {
+            throw error;
+        }
+        if (firstFailure != null) {
+            throw new TranslationProcessingException("Failed to process document translation.", firstFailure);
+        }
+        return new ArrayList<>(Arrays.asList(translated));
     }
 
-    private List<String> translatePages(List<byte[]> pages, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
+    private String translatePage(BufferedImage page, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
         try {
             if (strategy == TranslationStrategy.SINGLE) {
-                return textTranslationService.translatePagesSingleStrategy(pages, targetLanguage, renderAsMarkdown);
+                return textTranslationService.translatePageSingleStrategy(page, targetLanguage, renderAsMarkdown);
             }
-            List<String> extracted = ocrService.extractText(pages);
-            return textTranslationService.translatePages(extracted, targetLanguage, renderAsMarkdown);
+            String extracted = ocrService.extractText(page);
+            return textTranslationService.translatePage(extracted, targetLanguage, renderAsMarkdown);
         } catch (TranslationProcessingException ex) {
             throw ex;
         } catch (RuntimeException ex) {
@@ -254,17 +358,45 @@ public class TranslationService {
         }
     }
 
+    private static List<PageLayout> layouts(DocumentPages pages) {
+        List<PageLayout> layouts = new ArrayList<>(pages.pageCount());
+        for (int index = 0; index < pages.pageCount(); index++) {
+            layouts.add(pages.layout(index));
+        }
+        return layouts;
+    }
+
+    private static BufferedImage renderPage(DocumentPages pages, int index) {
+        try {
+            return pages.render(index);
+        } catch (IOException exception) {
+            throw new InvalidDocumentException("Document is invalid or cannot be parsed.", exception);
+        }
+    }
+
     private TranslationStrategy resolveStrategy(TranslationStrategy requestStrategy) {
         return requestStrategy != null ? requestStrategy : this.defaultStrategy;
     }
 
-    private List<byte[]> extractPages(MultipartFile file) throws IOException {
+    private DocumentPages openPages(MultipartFile file) throws IOException {
         byte[] bytes = validateAndRead(file);
-        DocumentParser parser = resolveParser(file, bytes);
+        DocumentParser parser = parserResolver.resolve(bytes);
+        return openPages(parser, bytes);
+    }
+
+    private static DocumentPages openPages(DocumentParser parser, byte[] bytes) {
         try {
-            return parser.renderPages(bytes);
+            return parser.open(bytes);
         } catch (IOException exception) {
             throw new InvalidDocumentException("Document is invalid or cannot be parsed.", exception);
+        }
+    }
+
+    private static void closeQuietly(DocumentPages pages) {
+        try {
+            pages.close();
+        } catch (IOException exception) {
+            log.warn("Unable to close the document", exception);
         }
     }
 
@@ -291,52 +423,8 @@ public class TranslationService {
         }
     }
 
-    private DocumentParser resolveParser(MultipartFile file, byte[] bytes) {
-        String contentType = file.getContentType();
-        DocumentParser parser = null;
-        if (contentType != null) {
-            parser = parsersByMimeType.get(contentType);
-        }
-        if (parser == null && isPdf(bytes)) {
-                parser = parsersByMimeType.get(PDF_MIME_TYPE);
-            }
-
-        if (parser == null) {
-            throw new InvalidDocumentException(
-                    "Unsupported file format: '%s'. Supported formats: %s."
-                            .formatted(contentType, parsersByMimeType.keySet()));
-        }
-        return parser;
-    }
-
-    private static boolean isPdf(byte[] bytes) {
-        if (bytes.length < PDF_MAGIC.length) {
-            return false;
-        }
-        for (int i = 0; i < PDF_MAGIC.length; i++) {
-            if (bytes[i] != PDF_MAGIC[i]) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private TranslationJobResponse toResponse(TranslationJob job) {
         return new TranslationJobResponse(job.jobId(), job.status());
-    }
-
-    private static Map<String, DocumentParser> buildParsersByMimeType(List<DocumentParser> parsers) {
-        Map<String, DocumentParser> parserMap = new LinkedHashMap<>();
-        for (DocumentParser parser : parsers) {
-            for (String mimeType : parser.supportedMimeTypes()) {
-                DocumentParser previous = parserMap.putIfAbsent(mimeType, parser);
-                if (previous != null && previous != parser) {
-                    throw new IllegalStateException("Duplicate parser mapping for MIME type '%s'."
-                            .formatted(mimeType));
-                }
-            }
-        }
-        return Map.copyOf(parserMap);
     }
 
     private static long parseSize(String sizeStr) {

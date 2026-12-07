@@ -8,8 +8,7 @@ import org.springframework.stereotype.Service;
 import zas.admin.zia.translation.service.ContentLogging;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.awt.image.BufferedImage;
 
 @Service
 public class OcrExtractionService {
@@ -30,24 +29,23 @@ public class OcrExtractionService {
         this.imagePreprocessor = imagePreprocessor;
     }
 
-    public List<String> extractText(List<byte[]> pageImages) {
-        List<String> extracted = new ArrayList<>(pageImages.size());
-        for (byte[] imageBytes : pageImages) {
-            extracted.add(read(imageBytes, false));
-        }
-        return extracted;
+    /**
+     * Extracts the text of one rendered page with the vision model.
+     */
+    public String extractText(BufferedImage pageImage) {
+        return read(pageImage, false);
     }
 
     /**
      * Reads the text of one page; the answer is never logged, even by the diagnostic advisors (documents of insured
      * persons).
      */
-    public String extractPageText(byte[] pageImage) {
+    public String extractPageText(BufferedImage pageImage) {
         return read(pageImage, true);
     }
 
-    private String read(byte[] imageBytes, boolean confidential) {
-        Media media = imagePreprocessor.toMedia(imageBytes);
+    private String read(BufferedImage pageImage, boolean confidential) {
+        Media media = imagePreprocessor.toMedia(pageImage);
         UserMessage message = UserMessage.builder()
                 .text(OCR_PROMPT)
                 .media(media)

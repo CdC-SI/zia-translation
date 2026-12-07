@@ -15,7 +15,7 @@ import org.springframework.util.MimeTypeUtils;
 import zas.admin.zia.translation.service.ContentLogging;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
-import java.util.List;
+import java.awt.image.BufferedImage;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -36,56 +36,43 @@ class OcrExtractionServiceTest {
     @InjectMocks
     private OcrExtractionService service;
 
+    private static final BufferedImage PAGE = new BufferedImage(4, 4, BufferedImage.TYPE_INT_RGB);
+
     @Test
-    void extractText_singlePage_returnsExtractedText() {
+    void extractText_returnsExtractedText() {
         stubPreprocessor();
         stubVisionClient("Extracted text from page");
 
-        List<String> result = service.extractText(List.of(new byte[]{1, 2, 3}));
-
-        assertThat(result).containsExactly("Extracted text from page");
-    }
-
-    @Test
-    void extractText_multiplePages_returnsOneEntryPerPage() {
-        stubPreprocessor();
-        stubVisionClient("page text");
-
-        List<byte[]> pages = List.of(new byte[]{1}, new byte[]{2}, new byte[]{3});
-        List<String> result = service.extractText(pages);
-
-        assertThat(result).hasSize(3);
+        assertThat(service.extractText(PAGE)).isEqualTo("Extracted text from page");
     }
 
     @Test
     void extractText_nullResponseContent_returnsEmptyString() {
         stubPreprocessor();
-        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
-        when(callResponseSpec.content()).thenReturn(null);
+        stubVisionClient(null);
 
-        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
-        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
-        when(requestSpec.advisors(ArgumentMatchers.<Consumer<ChatClient.AdvisorSpec>>any())).thenReturn(requestSpec);
-        when(requestSpec.call()).thenReturn(callResponseSpec);
-
-        when(visionClient.prompt()).thenReturn(requestSpec);
-
-        List<String> result = service.extractText(List.of(new byte[]{1}));
-
-        assertThat(result).containsExactly("");
+        assertThat(service.extractText(PAGE)).isEmpty();
     }
 
     @Test
-    void extractText_usesPreprocessedJpegMedia() {
+    void extractText_sendsThePreprocessedPage() {
         stubVisionClient("Extracted text from page");
-        ArgumentCaptor<byte[]> bytesCaptor = ArgumentCaptor.forClass(byte[].class);
         Media jpegMedia = new Media(MimeTypeUtils.IMAGE_JPEG, new ByteArrayResource(new byte[]{9, 9, 9}));
-        when(imagePreprocessor.toMedia(bytesCaptor.capture())).thenReturn(jpegMedia);
+        when(imagePreprocessor.toMedia(PAGE)).thenReturn(jpegMedia);
 
-        service.extractText(List.of(new byte[]{1, 2, 3}));
+        service.extractText(PAGE);
 
-        verify(imagePreprocessor).toMedia(any(byte[].class));
-        assertThat(bytesCaptor.getValue()).containsExactly(1, 2, 3);
+        verify(imagePreprocessor).toMedia(PAGE);
+    }
+
+    @Test
+    void extractText_keepsContentLoggingEnabled() {
+        stubPreprocessor();
+        ChatClient.ChatClientRequestSpec requestSpec = stubVisionClient("text");
+
+        service.extractText(PAGE);
+
+        assertThat(contentLoggingDisabled(requestSpec)).isFalse();
     }
 
     @Test
@@ -93,19 +80,23 @@ class OcrExtractionServiceTest {
         stubPreprocessor();
         ChatClient.ChatClientRequestSpec requestSpec = stubVisionClient("insured text");
 
-        String result = service.extractPageText(new byte[]{1});
+        assertThat(service.extractPageText(PAGE)).isEqualTo("insured text");
+        assertThat(contentLoggingDisabled(requestSpec)).isTrue();
+    }
 
-        assertThat(result).isEqualTo("insured text");
+    private static boolean contentLoggingDisabled(ChatClient.ChatClientRequestSpec requestSpec) {
         ArgumentCaptor<Consumer<ChatClient.AdvisorSpec>> advisors = ArgumentCaptor.captor();
         verify(requestSpec).advisors(advisors.capture());
         ChatClient.AdvisorSpec spec = mock(ChatClient.AdvisorSpec.class);
+        ArgumentCaptor<Object> value = ArgumentCaptor.captor();
         advisors.getValue().accept(spec);
-        verify(spec).param(ContentLogging.DISABLED, true);
+        verify(spec).param(ArgumentMatchers.eq(ContentLogging.DISABLED), value.capture());
+        return (Boolean) value.getValue();
     }
 
     private void stubPreprocessor() {
         Media jpegMedia = new Media(MimeTypeUtils.IMAGE_JPEG, new ByteArrayResource(new byte[]{9, 9, 9}));
-        when(imagePreprocessor.toMedia(any(byte[].class))).thenReturn(jpegMedia);
+        when(imagePreprocessor.toMedia(any(BufferedImage.class))).thenReturn(jpegMedia);
     }
 
     private ChatClient.ChatClientRequestSpec stubVisionClient(String content) {

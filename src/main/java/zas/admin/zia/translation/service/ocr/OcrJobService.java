@@ -8,15 +8,17 @@ import org.springframework.stereotype.Service;
 import org.springframework.util.unit.DataSize;
 import org.springframework.web.multipart.MultipartFile;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
+import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
-import zas.admin.zia.translation.service.parser.DocumentParsers;
+import zas.admin.zia.translation.service.parser.DocumentParserResolver;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Executor;
@@ -24,7 +26,8 @@ import java.util.concurrent.RejectedExecutionException;
 
 /**
  * Asynchronous full-text OCR of some pages of a document (PDF or image) with the vision model, page by page: the
- * pages read so far can be fetched before the end of the job. The content of the document is never logged.
+ * pages read so far can be fetched before the end of the job. The pages are rendered one at a time and the document is
+ * counted in the shared {@link DocumentMemoryBudget} until the job ends. The content of the document is never logged.
  */
 @Service
 public class OcrJobService {
@@ -33,7 +36,8 @@ public class OcrJobService {
 
     private final OcrJobStore jobStore;
     private final OcrExtractionService ocr;
-    private final List<DocumentParser> parsers;
+    private final DocumentParserResolver parserResolver;
+    private final DocumentMemoryBudget memoryBudget;
     private final Executor executor;
     private final long maxFileSizeBytes;
     private final int maxPages;
@@ -42,6 +46,7 @@ public class OcrJobService {
             OcrJobStore jobStore,
             OcrExtractionService ocr,
             List<DocumentParser> parsers,
+            DocumentMemoryBudget memoryBudget,
             @Qualifier("translationTaskExecutor") Executor executor,
             @Value("${zia.translation.pdf.max-file-size}") DataSize maxFileSize,
             @Value("${zia.ocr.max-pages:20}") int maxPages) {
@@ -50,7 +55,8 @@ public class OcrJobService {
         }
         this.jobStore = jobStore;
         this.ocr = ocr;
-        this.parsers = List.copyOf(parsers);
+        this.parserResolver = new DocumentParserResolver(parsers);
+        this.memoryBudget = memoryBudget;
         this.executor = executor;
         this.maxFileSizeBytes = maxFileSize.toBytes();
         this.maxPages = maxPages;
@@ -62,22 +68,32 @@ public class OcrJobService {
      *
      * @throws InvalidDocumentException     unreadable or unsupported document, or no page of the document requested
      * @throws DocumentTooLargeException    document larger than the configured maximum
-     * @throws OcrCapacityExceededException no capacity left to process the job
+     * @throws OcrCapacityExceededException no capacity left to process the job (executor or document memory budget)
      */
     public OcrJobResponse submit(MultipartFile file, List<Integer> pages) throws IOException {
         byte[] document = readDocument(file);
-        DocumentParser parser = DocumentParsers.select(parsers, document, file.getContentType())
-                .orElseThrow(() -> new InvalidDocumentException(
-                        "Unsupported document type: only PDF and images (PNG, JPEG, GIF, BMP) are accepted."));
+        DocumentParser parser = parserResolver.resolve(document);
         int pageCount = pageCount(parser, document);
         List<String> warnings = new ArrayList<>();
         List<Integer> selected = selectPages(pages, pageCount, warnings);
 
         OcrJob job = OcrJob.pending(UUID.randomUUID().toString(), Instant.now(), pageCount, selected, warnings);
+        DocumentMemoryBudget.Reservation reservation = memoryBudget.tryReserve(document.length).orElseThrow(() -> {
+            log.warn("Document memory budget full ({} of {} bytes reserved), rejected OCR of {} bytes",
+                    memoryBudget.reservedBytes(), memoryBudget.maxBytes(), document.length);
+            return new OcrCapacityExceededException("Too many documents waiting, retry later.", null);
+        });
         jobStore.add(job);
         try {
-            executor.execute(() -> process(job.jobId(), document, parser, selected));
+            executor.execute(() -> {
+                try {
+                    process(job.jobId(), document, parser, selected);
+                } finally {
+                    reservation.release();
+                }
+            });
         } catch (RejectedExecutionException ex) {
+            reservation.release();
             jobStore.delete(job.jobId());
             throw new OcrCapacityExceededException("Too many OCR jobs in progress, retry later.", ex);
         }
@@ -91,23 +107,16 @@ public class OcrJobService {
 
     void process(String jobId, byte[] document, DocumentParser parser, List<Integer> selected) {
         jobStore.update(jobId, OcrJob::running);
-        try {
-            List<byte[]> images = render(jobId, document, parser, selected);
-            if (images.stream().allMatch(Objects::isNull)) {
-                log.warn("OCR job {} failed: unreadable document", jobId);
-                selected.forEach(page -> jobStore.update(jobId, job -> job.pageFailed(page)));
-                jobStore.update(jobId, job -> job.failed(
-                        new OcrError(OcrError.UNREADABLE_DOCUMENT, "The document cannot be read."), Instant.now()));
-                return;
-            }
+        try (DocumentPages pages = parser.open(document)) {
+            int rendered = 0;
             int read = 0;
-            for (int index = 0; index < selected.size(); index++) {
-                int page = selected.get(index);
-                byte[] image = images.get(index);
+            for (int page : selected) {
+                BufferedImage image = renderPage(jobId, pages, page);
                 if (image == null) {
                     jobStore.update(jobId, job -> job.pageFailed(page));
                     continue;
                 }
+                rendered++;
                 try {
                     String markdown = ocr.extractPageText(image);
                     jobStore.update(jobId, job -> job.pageRead(new OcrPage(page, markdown)));
@@ -117,6 +126,10 @@ public class OcrJobService {
                     jobStore.update(jobId, job -> job.pageFailed(page));
                 }
             }
+            if (rendered == 0) {
+                failUnreadable(jobId);
+                return;
+            }
             if (read == 0) {
                 jobStore.update(jobId, job -> job.failed(
                         new OcrError(OcrError.OCR_FAILED, "No page of the document could be read."), Instant.now()));
@@ -125,6 +138,10 @@ public class OcrJobService {
             }
             jobStore.update(jobId, job -> job.succeeded(Instant.now()));
             log.info("OCR job {} succeeded: {} of {} pages read", jobId, read, selected.size());
+        } catch (IOException ex) {
+            log.warn("OCR job {}: document cannot be opened ({})", jobId, ex.getClass().getSimpleName());
+            selected.forEach(page -> jobStore.update(jobId, job -> job.pageFailed(page)));
+            failUnreadable(jobId);
         } catch (RuntimeException ex) {
             log.error("OCR job {} failed", jobId, ex);
             jobStore.update(jobId, job -> job.failed(
@@ -132,34 +149,16 @@ public class OcrJobService {
         }
     }
 
-    /**
-     * Renders the selected pages at once or, when that fails, page by page so that one broken page does not lose the
-     * others.
-     *
-     * @return one image per selected page, {@code null} for a page that cannot be rendered
-     */
-    private static List<byte[]> render(String jobId, byte[] document, DocumentParser parser, List<Integer> selected) {
-        List<byte[]> images;
-        try {
-            images = parser.renderSelectedPages(document, selected);
-        } catch (IOException | RuntimeException ex) {
-            log.warn("OCR job {}: rendering failed ({}), rendering the pages one by one", jobId,
-                    ex.getClass().getSimpleName());
-            List<byte[]> pageImages = new ArrayList<>(selected.size());
-            for (int page : selected) {
-                pageImages.add(renderPage(jobId, document, parser, page));
-            }
-            return pageImages;
-        }
-        if (images.size() != selected.size()) {
-            throw new IllegalStateException("%d pages rendered instead of %d".formatted(images.size(), selected.size()));
-        }
-        return images;
+    private void failUnreadable(String jobId) {
+        log.warn("OCR job {} failed: unreadable document", jobId);
+        jobStore.update(jobId, job -> job.failed(
+                new OcrError(OcrError.UNREADABLE_DOCUMENT, "The document cannot be read."), Instant.now()));
     }
 
-    private static byte[] renderPage(String jobId, byte[] document, DocumentParser parser, int page) {
+    /** Renders one page (1-based); {@code null} when it cannot be rendered, so that the other pages are still read. */
+    private static BufferedImage renderPage(String jobId, DocumentPages pages, int page) {
         try {
-            return parser.renderSelectedPages(document, List.of(page)).getFirst();
+            return pages.render(page - 1);
         } catch (IOException | RuntimeException ex) {
             log.warn("OCR job {}: page {} cannot be rendered ({})", jobId, page, ex.getClass().getSimpleName());
             return null;
@@ -199,7 +198,9 @@ public class OcrJobService {
     private static int pageCount(DocumentParser parser, byte[] document) {
         int pageCount;
         try {
-            pageCount = parser.pageCount(document);
+            try (DocumentPages pages = parser.open(document)) {
+                pageCount = pages.pageCount();
+            }
         } catch (IOException | RuntimeException ex) {
             throw new InvalidDocumentException("The document cannot be read.");
         }
