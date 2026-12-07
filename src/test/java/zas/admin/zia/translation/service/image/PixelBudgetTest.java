@@ -1,13 +1,12 @@
 package zas.admin.zia.translation.service.image;
 
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
-
 import java.util.Random;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 class PixelBudgetTest {
 
@@ -137,5 +136,11 @@ class PixelBudgetTest {
         PixelBudget budget = new PixelBudget(1_000_000);
 
         assertThatThrownBy(() -> budget.fitImage(0, 10)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void fitPage_absurdAspectRatio_isRejected() {
+        assertThatThrownBy(() -> new PixelBudget(1_000_000).fitPage(14400, 1e-10))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

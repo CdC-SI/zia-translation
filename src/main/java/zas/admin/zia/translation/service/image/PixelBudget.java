@@ -93,7 +93,11 @@ public record PixelBudget(long maxPixels) {
     }
 
     private static int side(double length, double scale) {
-        return (int) Math.max(1, Math.floor(length * scale + TOLERANCE));
+        double side = Math.floor(length * scale + TOLERANCE);
+        if (side > Integer.MAX_VALUE - MULTIPLE) {
+            throw new IllegalArgumentException("Page too elongated to render: " + length + " at scale " + scale);
+        }
+        return (int) Math.max(1, side);
     }
 
     static int padded(int side) {
