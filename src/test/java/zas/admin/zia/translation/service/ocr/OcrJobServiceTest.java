@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.util.unit.DataSize;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.image.PixelBudget;
 import zas.admin.zia.translation.service.job.DocumentMemoryBudget;
 import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
@@ -271,7 +272,7 @@ class OcrJobServiceTest {
         assertThat(done.status()).isEqualTo(OcrStatus.FAILED);
         assertThat(done.error().code()).isEqualTo(OcrError.UNREADABLE_DOCUMENT);
         assertThat(done.failedPages()).containsExactly(1, 2);
-        verifyNoInteractions(ocr);
+        verify(ocr, never()).extractPageText(any());
         assertThat(opened).allMatch(FakePages::isClosed);
     }
 
@@ -374,7 +375,7 @@ class OcrJobServiceTest {
         }
 
         @Override
-        public BufferedImage render(int index) throws IOException {
+        public BufferedImage render(int index, PixelBudget budget) throws IOException {
             rendered.add(index);
             if (brokenPages.contains(index + 1)) {
                 throw new IOException("broken page");

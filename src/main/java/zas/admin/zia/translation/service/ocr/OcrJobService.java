@@ -166,9 +166,9 @@ public class OcrJobService {
     }
 
     /** Renders one page (1-based); {@code null} when it cannot be rendered, so that the other pages are still read. */
-    private static BufferedImage renderPage(String jobId, DocumentPages pages, int page) {
+    private BufferedImage renderPage(String jobId, DocumentPages pages, int page) {
         try {
-            return pages.render(page - 1);
+            return pages.render(page - 1, ocr.budget());
         } catch (IOException | RuntimeException ex) {
             log.warn("OCR job {}: page {} cannot be rendered ({})", jobId, page, ex.getClass().getSimpleName());
             return null;

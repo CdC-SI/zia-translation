@@ -6,6 +6,7 @@ import org.springframework.ai.content.Media;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import zas.admin.zia.translation.service.ContentLogging;
+import zas.admin.zia.translation.service.image.PixelBudget;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
 import java.awt.image.BufferedImage;
@@ -27,6 +28,11 @@ public class OcrExtractionService {
     OcrExtractionService(@Qualifier("visionChatClient") ChatClient visionClient, VisionImagePreprocessor imagePreprocessor) {
         this.visionClient = visionClient;
         this.imagePreprocessor = imagePreprocessor;
+    }
+
+    /** The budget to render the pages at: the one of the preprocessor that sends them (no resize afterwards). */
+    PixelBudget budget() {
+        return imagePreprocessor.budget();
     }
 
     /**
