@@ -1,6 +1,10 @@
 package zas.admin.zia.translation.service.glossary;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.model.ToolContext;
@@ -9,9 +13,7 @@ import org.springframework.ai.tool.annotation.ToolParam;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
-import java.util.Arrays;
-import java.util.List;
-import java.util.Objects;
+import com.fasterxml.jackson.annotation.JsonInclude;
 
 /**
  * The function the model can call during a translation. Spring AI turns the {@link Tool} method below into a
@@ -35,6 +37,12 @@ public class AcronymLookupTool {
             + "that fits (usually this acronym itself). Do not look it up again.";
     static final String SAME_LANGUAGE_UNKNOWN = "The text is already in the target language: there is nothing to "
             + "translate. Keep this acronym as written and do not look it up again.";
+    /** Note for a lookup in a source language the glossary does not cover (e.g. "BG"). */
+    static final String UNSUPPORTED_SOURCE_LANGUAGE = "The glossary only covers German, French, Italian and English "
+            + "texts: translate this acronym as you normally would. Do not look it up again.";
+    /** Note for an acronym the glossary does not know: without it the model looks it up again (seen on 07.12). */
+    static final String NOT_FOUND = "Not in the glossary: translate this acronym as you normally would. "
+            + "Do not look it up again.";
 
     private static final Logger log = LoggerFactory.getLogger(AcronymLookupTool.class);
 
@@ -58,17 +66,27 @@ public class AcronymLookupTool {
             List<String> acronyms,
             @ToolParam(description = "Language of the sentences around the acronyms (not of the acronyms themselves): "
                 + "DE (German), FR (French), IT (Italian), EN (English)")
-            SourceLanguage sourceLanguage,
+            String sourceLanguage,
             ToolContext toolContext) {
 
         String targetLanguage = (String) toolContext.getContext().get(TARGET_LANGUAGE);
-        if (sourceLanguage == null) {
+        if (sourceLanguage == null || sourceLanguage.isBlank()) {
             // Spring AI returns this message to the model as the tool result, so the model can call again.
             log.warn("lookup_acronyms called without a source language: asking the model to call again");
             throw new IllegalArgumentException("sourceLanguage is missing. Call lookup_acronyms again with the same "
                     + "acronyms and sourceLanguage DE, FR, IT or EN.");
         }
-        String source = sourceLanguage.code();
+        Optional<SourceLanguage> language = SourceLanguage.parse(sourceLanguage);
+        if (language.isEmpty()) {
+            // The value is model output: INFO says what happened, the value itself goes to DEBUG.
+            log.info("lookup_acronyms called with a source language the glossary does not cover: "
+                    + "telling the model to translate without it");
+            log.debug("lookup_acronyms unsupported source language '{}'", sourceLanguage);
+            return splitAcronyms(acronyms).stream()
+                    .map(acronym -> new AcronymLookupResult(acronym, false, List.of(), UNSUPPORTED_SOURCE_LANGUAGE))
+                    .toList();
+        }
+        String source = language.get().code();
         List<AcronymLookupResult> results = splitAcronyms(acronyms).stream()
                 .map(acronym -> lookup(acronym, source, targetLanguage))
                 .toList();
@@ -110,7 +128,7 @@ public class AcronymLookupTool {
         List<Candidate> candidates = glossary.lookup(acronym, sourceLanguage, targetLanguage).stream()
                 .map(concept -> toCandidate(concept, targetLanguage))
                 .toList();
-        return new AcronymLookupResult(acronym, !candidates.isEmpty(), candidates, null);
+        return new AcronymLookupResult(acronym, !candidates.isEmpty(), candidates, candidates.isEmpty() ? NOT_FOUND : null);
     }
 
     private static Candidate toCandidate(GlossaryConcept concept, String targetLanguage) {
@@ -132,7 +150,7 @@ public class AcronymLookupTool {
 
     /**
      * What the model receives for one acronym. {@code found} is false when the glossary doesn't know it;
-     * {@code note} is an instruction for special cases (source language = target language), absent otherwise.
+     * {@code note} is an instruction for special cases (not found, same language, unsupported language), absent otherwise.
      */
     public record AcronymLookupResult(
             String acronym,
