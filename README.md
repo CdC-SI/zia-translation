@@ -267,7 +267,7 @@ répond `404`.
 ## 3. OCR du texte intégral (`/api/v1/ocr-jobs`)
 
 Lecture du texte complet des pages d'un document (PDF ou image) par le modèle vision, en Markdown, page par page.
-Le client principal est `zia-mcp` (outil `read_insured_document`), via l'`OcrClient` de `jweb-translation-starter`,
+Le client principal est `zia-mcp` (outil `read_insured_document`), via l'`OcrClient` de `jweb-zia-starter`,
 pour les pages scannées des documents Gaime. Même accès que le reste du service (`zia.security.translator-groups`).
 
 | Route | Description |
