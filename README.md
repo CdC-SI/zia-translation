@@ -28,7 +28,7 @@ Deux stratégies existent :
 
 Un pied de page signale que le document a été traduit par une IA.
 
-Avec `zia.translation.source-language.enabled` (`ZIA_SOURCE_LANGUAGE_ENABLED`, `false`), les jobs `/pdf` et `/md`
+Avec `zia.translation.source-language.enabled` (`ZIA_SOURCE_LANGUAGE_ENABLED`, `true`), les jobs `/pdf` et `/md`
 demandent aussi au modèle la langue source, comme la traduction de documents de copilot-backend : son nom écrit dans
 la langue cible (« Allemand »), pris sur la première page qui en a une. Le pied de page la nomme
 (`ZIA_PDF_FOOTER_WITH_SOURCE_FR|DE|IT|EN`, `{source_language}`), et le Markdown se termine par la même phrase, en
