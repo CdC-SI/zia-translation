@@ -9,6 +9,10 @@ import org.springframework.ai.model.tool.ToolCallLimitExceededException;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
+import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import zas.admin.zia.translation.service.IncompleteGenerationException;
 import zas.admin.zia.translation.service.ToolCallLimitReachedException;
 import zas.admin.zia.translation.service.glossary.AcronymLookupTool;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
@@ -19,6 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 @Service
 public class TextTranslationService {
@@ -67,6 +72,48 @@ public class TextTranslationService {
             %3$s\
             Return only the translated text, without any commentary, formatting, or additional explanation.
             """;
+
+    // Source language and JSON output, copied from copilot-backend's vision translation
+    // (ZasMessageService.translateImageMessage). Used for /pdf and /md jobs when zia.translation.source-language.enabled.
+    // No blank line inside: withToolInstruction inserts the acronym instruction at the first blank line of the prompt.
+    private static final String SOURCE_LANGUAGE_INSTRUCTION =
+            """
+            Detect the language of the source text as "detectedLanguage".
+            Translate the language name in "detectedLanguage" into %2$s. Examples:
+            - If the detected language is French and the target language is French → "Français"
+            - If the detected language is German and the target language is French → "Allemand"
+            - If the detected language is English and the target language is French → "Anglais"
+            - If the detected language is Spanish and the target language is English → "Spanish"
+            Output format:
+            - Return valid JSON only.
+            - The translated text MUST be in "translatedText".
+            - The detected language MUST be in "detectedLanguage".
+            - The target language MUST be in "targetLanguage".
+            - Do NOT include extra fields.
+            """;
+
+    // TRANSLATE_PROMPT_TEMPLATE with the source language and the JSON output instead of "Return only the translated text".
+    private static final String TRANSLATE_WITH_LANGUAGE_PROMPT_TEMPLATE =
+            """
+            Translate the following text into %1$s.
+            %3$s\
+            Preserve all Markdown formatting (headings, tables, lists) exactly as-is, inside "translatedText".
+            """ + SOURCE_LANGUAGE_INSTRUCTION + """
+
+            Text to translate into %2$s:
+
+            %4$s
+            """;
+
+    // SINGLE_STRATEGY_PROMPT_TEMPLATE with the source language and the JSON output.
+    private static final String SINGLE_STRATEGY_WITH_LANGUAGE_PROMPT_TEMPLATE =
+            """
+            Extract all the text from this image and translate it into %1$s.
+            %3$s\
+            Preserve the document structure using Markdown inside "translatedText": headings (#, ##), tables (| col |), bullet lists (- item).
+            """ + SOURCE_LANGUAGE_INSTRUCTION;
+
+    private static final JsonMapper JSON = JsonMapper.builder().build();
 
     // Added to the prompt only when the acronym lookup tool is offered (see withToolInstruction).
     private static final String ACRONYM_TOOL_INSTRUCTION =
@@ -131,6 +178,92 @@ public class TextTranslationService {
         String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
         return result != null ? result : "";
+    }
+
+    /**
+     * Translates the text of one page (TWO-step strategy) into Markdown and gets its source language, in one JSON
+     * answer. When the answer cannot be used, the page is translated again with {@link #translatePage}.
+     */
+    public PageTranslation translatePageWithLanguage(String extractedText, TargetLanguage targetLanguage) {
+        return withLanguage(llmClient, TRANSLATE_WITH_LANGUAGE_PROMPT_TEMPLATE, targetLanguage, extractedText, null,
+                () -> translatePage(extractedText, targetLanguage, true));
+    }
+
+    /**
+     * Single strategy counterpart of {@link #translatePageWithLanguage}.
+     */
+    public PageTranslation translatePageSingleStrategyWithLanguage(BufferedImage pageImage, TargetLanguage targetLanguage) {
+        Media media = imagePreprocessor.toMedia(pageImage);
+        return withLanguage(visionClient, SINGLE_STRATEGY_WITH_LANGUAGE_PROMPT_TEMPLATE, targetLanguage, "", media,
+                () -> {
+                    String result = call(visionClient, buildPrompt(SINGLE_STRATEGY_PROMPT_TEMPLATE, targetLanguage, ""),
+                            media, acronymToolLanguage(targetLanguage));
+                    return result != null ? result : "";
+                });
+    }
+
+    /**
+     * A language problem never fails the page: an answer that is cut off, is not JSON or has no
+     * {@code translatedText} is logged and the page is translated again with today's prompt, without language.
+     */
+    private PageTranslation withLanguage(ChatClient client, String template, TargetLanguage targetLanguage, String text,
+                                         Media media, Supplier<String> fallback) {
+        try {
+            // The JSON is asked in the prompt only: with a response_format (json_schema), vLLM's guided decoding lets the
+            // model write nothing but the JSON object, so it would never call lookup_acronyms.
+            String answer = call(client, buildPrompt(template, targetLanguage, text), media,
+                    acronymToolLanguage(targetLanguage));
+            return parsePageTranslation(answer);
+        } catch (RuntimeException exception) {
+            if (!isUnusableAnswer(exception)) {
+                throw exception;
+            }
+            log.warn("Unusable translation with source language ({}): translating the page again without it",
+                    exception.getMessage());
+            return new PageTranslation(fallback.get(), null);
+        }
+    }
+
+    static PageTranslation parsePageTranslation(String answer) {
+        if (answer == null) {
+            throw new UnusableAnswerException("Empty answer", null);
+        }
+        int start = answer.indexOf('{');
+        int end = answer.lastIndexOf('}');
+        if (start < 0 || end <= start) {
+            throw new UnusableAnswerException("No JSON object in the answer", null);
+        }
+        JsonNode root;
+        try {
+            root = JSON.readTree(answer.substring(start, end + 1));
+        } catch (JacksonException exception) {
+            throw new UnusableAnswerException("Invalid JSON in the answer", exception);
+        }
+        JsonNode translated = root.get("translatedText");
+        if (translated == null || !translated.isString()) {
+            throw new UnusableAnswerException("No translatedText in the answer", null);
+        }
+        JsonNode language = root.get("detectedLanguage");
+        String detected = language != null && language.isString() && !language.asString().isBlank()
+                ? language.asString().strip()
+                : null;
+        return new PageTranslation(translated.asString(), detected);
+    }
+
+    private static boolean isUnusableAnswer(Throwable exception) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof IncompleteGenerationException || cause instanceof UnusableAnswerException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** The JSON answer of a translation with source language cannot be used. */
+    static final class UnusableAnswerException extends RuntimeException {
+        UnusableAnswerException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     /**
