@@ -102,6 +102,42 @@ class TextTranslationServiceTest {
     }
 
     @Test
+    void translatePageSingleStrategy_blankResponse_returnsEmptyString() {
+        stubImagePreprocessor();
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(" \n\t");
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+        List<String> result = List.of(service.translatePageSingleStrategy(PAGE, TargetLanguage.FR, true));
+
+        assertThat(result).containsExactly("");
+    }
+
+    @Test
+    void translatePageSingleStrategy_noTextMarker_returnsEmptyString() {
+        stubImagePreprocessor();
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(" no_text_found \n");
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+        List<String> result = List.of(service.translatePageSingleStrategy(PAGE, TargetLanguage.FR, true));
+
+        assertThat(result).containsExactly("");
+    }
+
+    @Test
     void translatePages_renderAsMarkdownFalse_doesNotIncludeMarkdownInstructions() {
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
 
@@ -227,6 +263,64 @@ class TextTranslationServiceTest {
                 .expectNext("Token1")
                 .expectNext("Token2")
                 .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerSentAsOneToken_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerSplitAcrossEveryBoundary_emitsNothing() {
+        String marker = "NO_TEXT_FOUND";
+        for (int split = 1; split < marker.length(); split++) {
+            TextTranslationService service =
+                    stubSingleStrategyStream(Flux.just(marker.substring(0, split), marker.substring(split)));
+
+            StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                    .as("split at index " + split)
+                    .verifyComplete();
+        }
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textSharingMarkerPrefix_isForwardedUnchanged() {
+        // "NO_TEXT_FOUND" is exactly the marker's length, so the filter is still buffering when the second
+        // token arrives; both tokens are then flushed together as soon as the combined buffer exceeds it.
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND", "ATION: some text"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext("NO_TEXT_FOUNDATION: some text")
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textDivergingEarly_isForwardedUnchanged() {
+        // "No" alone is still a case-insensitive prefix of "NO_TEXT_FOUND", so the filter keeps buffering
+        // through the first token; it diverges once " readable" is appended, flushing both held tokens together.
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("No", " readable", " text here"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext("No readable")
+                .expectNext(" text here")
+                .verifyComplete();
+    }
+
+    private TextTranslationService stubSingleStrategyStream(Flux<String> tokens) {
+        stubImagePreprocessor();
+        ChatClient.StreamResponseSpec streamResponseSpec = mock(ChatClient.StreamResponseSpec.class);
+        when(streamResponseSpec.content()).thenReturn(tokens);
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.stream()).thenReturn(streamResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        return new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
     }
 
     @Test

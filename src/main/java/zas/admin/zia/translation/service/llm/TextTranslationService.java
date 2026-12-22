@@ -23,6 +23,11 @@ import java.util.Optional;
 @Service
 public class TextTranslationService {
 
+    // Seen in production: an image with no readable text made the model describe the image instead of
+    // transcribing it, or ramble until it hit its token cap. Asking it to return nothing was tried first,
+    // but models rarely emit a truly empty answer; a concrete marker to output instead is followed reliably.
+    private static final String NO_TEXT_MARKER = "NO_TEXT_FOUND";
+
     private static final String LANGUAGE_INSTRUCTION =
             """
             The target language is %1$s.
@@ -59,6 +64,7 @@ public class TextTranslationService {
             %3$s\
             Preserve the document structure using Markdown: headings (#, ##), tables (| col |), bullet lists (- item).
             Return only the translated text in Markdown format, without any commentary or additional explanation.
+            Do not describe the image or invent text. If the image has no readable text, output exactly this and nothing else: NO_TEXT_FOUND
             """;
 
     private static final String SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE =
@@ -66,6 +72,7 @@ public class TextTranslationService {
             Extract all the text from this image and translate it into %1$s.
             %3$s\
             Return only the translated text, without any commentary, formatting, or additional explanation.
+            Do not describe the image or invent text. If the image has no readable text, output exactly this and nothing else: NO_TEXT_FOUND
             """;
 
     // Added to the prompt only when the acronym lookup tool is offered (see withToolInstruction).
@@ -130,7 +137,8 @@ public class TextTranslationService {
         Media media = imagePreprocessor.toMedia(pageImage);
         String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
-        return result != null ? result : "";
+        String stripped = result == null ? "" : result.strip();
+        return stripped.isEmpty() || stripped.equalsIgnoreCase(NO_TEXT_MARKER) ? "" : result;
     }
 
     /**
@@ -151,12 +159,14 @@ public class TextTranslationService {
     }
 
     /**
-     * Streams the translation of a single image page (single strategy) token-by-token.
+     * Streams the translation of a single image page (single strategy) token-by-token. The {@link #NO_TEXT_MARKER}
+     * is filtered out via {@link #suppressNoTextMarker} so blank pages never show it to the user mid-stream.
      */
     public Flux<String> translatePageSingleStrategyStream(BufferedImage pageImage, TargetLanguage targetLanguage) {
         Media media = imagePreprocessor.toMedia(pageImage);
-        return stream(visionClient, buildPrompt(SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE, targetLanguage, ""), media,
+        Flux<String> tokens = stream(visionClient, buildPrompt(SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
+        return suppressNoTextMarker(tokens);
     }
 
     /**
@@ -192,6 +202,41 @@ public class TextTranslationService {
                     logToolLimitFallback(exception);
                     return request(client, prompt, media).stream().content();
                 });
+    }
+
+    /**
+     * Suppresses the {@link #NO_TEXT_MARKER} sentinel from a streamed answer without buffering more than its
+     * length: tokens are held only while the accumulated buffer could still be forming the marker. As soon as
+     * it diverges or grows past the marker's length, the buffer is flushed as-is and every later token is
+     * forwarded unchanged (live streaming resumes). If the stream ends with the buffer exactly equal to the
+     * marker, nothing is emitted.
+     */
+    static Flux<String> suppressNoTextMarker(Flux<String> source) {
+        return Flux.create(sink -> {
+            StringBuilder buffer = new StringBuilder();
+            boolean[] passthrough = {false};
+            source.subscribe(
+                    token -> {
+                        if (passthrough[0]) {
+                            sink.next(token);
+                            return;
+                        }
+                        buffer.append(token);
+                        boolean stillPrefix = buffer.length() <= NO_TEXT_MARKER.length()
+                                && NO_TEXT_MARKER.regionMatches(true, 0, buffer.toString(), 0, buffer.length());
+                        if (!stillPrefix) {
+                            passthrough[0] = true;
+                            sink.next(buffer.toString());
+                        }
+                    },
+                    sink::error,
+                    () -> {
+                        if (!passthrough[0] && !buffer.toString().strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
+                            sink.next(buffer.toString());
+                        }
+                        sink.complete();
+                    });
+        });
     }
 
     private static ChatClient.ChatClientRequestSpec request(ChatClient client, String prompt, Media media) {
