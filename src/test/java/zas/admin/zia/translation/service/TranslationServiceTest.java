@@ -783,7 +783,7 @@ class TranslationServiceTest {
     }
 
     @Test
-    void submitMarkdownTranslation_sourceLanguageEnabled_appendsOneFooterLineAtTheEnd() throws IOException {
+    void submitMarkdownTranslation_sourceLanguageEnabled_appendsOneFooterDivAtTheEnd() throws IOException {
         when(translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN)).thenReturn(
                 new TranslationJob("job-src-md", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.MARKDOWN));
         when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(2));
@@ -795,13 +795,13 @@ class TranslationServiceTest {
                 new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
 
         verify(markdownStorageService).store(eq("job-src-md"), eq(("# Un\n\n<div style=\"page-break-after: always;\"></div>\n\n# Deux"
-                + "\n\nLangue source détectée : Allemand\n")
+                + "\n\n<div class=\"zia-translation-footer\">Langue source détectée : Allemand</div>\n")
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         verify(translationJobStore).markCompleted("job-src-md");
     }
 
     @Test
-    void submitMarkdownTranslation_sourceLanguageUnknown_footerLineIsTheGenericFooter() throws IOException {
+    void submitMarkdownTranslation_sourceLanguageUnknown_footerDivHoldsTheGenericFooter() throws IOException {
         when(translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN)).thenReturn(
                 new TranslationJob("job-src-unknown", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.MARKDOWN));
         when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(1));
@@ -813,7 +813,7 @@ class TranslationServiceTest {
                 new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
 
         verify(markdownStorageService).store(eq("job-src-unknown"),
-                eq("# Un\n\nTraduit par IA.\n"
+                eq("# Un\n\n<div class=\"zia-translation-footer\">Traduit par IA.</div>\n"
                         .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
 

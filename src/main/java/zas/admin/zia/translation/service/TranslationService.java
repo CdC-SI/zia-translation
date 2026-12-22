@@ -60,7 +60,7 @@ public class TranslationService {
     private static final String PDF_TRANSLATION_FAILED_MESSAGE = "PDF translation failed.";
     private static final String MARKDOWN_TRANSLATION_FAILED_MESSAGE = "Markdown translation failed.";
     private static final String MARKDOWN_PAGE_SEPARATOR = "\n\n<div style=\"page-break-after: always;\"></div>\n\n";
-    private static final String MARKDOWN_FOOTER_TEMPLATE = "\n\n%s\n";
+    private static final String MARKDOWN_FOOTER_TEMPLATE = "\n\n<div class=\"zia-translation-footer\">%s</div>\n";
     private static final MediaType MARKDOWN_MEDIA_TYPE = new MediaType("text", "markdown");
 
     private final DocumentParserResolver parserResolver;
@@ -84,7 +84,7 @@ public class TranslationService {
 
     /**
      * @param sourceLanguageEnabled {@code /pdf} and {@code /md} jobs ask the model for the source language and name it
-     *                              in the PDF footer and in a footer line at the end of the Markdown; {@code false}:
+     *                              in the PDF footer and in a footer {@code <div>} at the end of the Markdown; {@code false}:
      *                              prompts, PDF and Markdown as before
      */
     TranslationService(

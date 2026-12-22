@@ -125,8 +125,8 @@ paths:
       summary: Submit an async Markdown translation job
       description: >
         Pages are separated by `<div style="page-break-after: always;"></div>`. When the service runs with
-        `ZIA_SOURCE_LANGUAGE_ENABLED=true`, the Markdown ends with one footer line in plain text, after a blank line:
-        the same text as the PDF footer.
+        `ZIA_SOURCE_LANGUAGE_ENABLED=true`, the Markdown ends, after a blank line, with `<div class="zia-translation-footer">…</div>`:
+        the same text as the PDF footer, in an HTML block that a script can find and remove.
       operationId: translateToMarkdown
       requestBody:
         required: true
