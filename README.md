@@ -28,6 +28,14 @@ Deux stratégies existent :
 
 Un pied de page signale que le document a été traduit par une IA.
 
+Avec `zia.translation.source-language.enabled` (`ZIA_SOURCE_LANGUAGE_ENABLED`, `true`), les jobs `/pdf` et `/md`
+demandent aussi au modèle la langue source, comme la traduction de documents de copilot-backend : son nom écrit dans
+la langue cible (« Allemand »), pris sur la première page qui en a une. Le pied de page la nomme
+(`ZIA_PDF_FOOTER_WITH_SOURCE_FR|DE|IT|EN`, `{source_language}`), et le Markdown se termine par la même phrase, dans
+un bloc `<div class="zia-translation-footer">` facile à retirer. Le modèle répond alors en JSON, demandé dans le
+prompt seulement : un `response_format` (`json_schema`) l'empêcherait d'appeler `lookup_acronyms`. Une réponse
+inutilisable est retraduite avec le prompt habituel, sans langue : le job n'échoue pas pour autant.
+
 Les jobs asynchrones (`/pdf`, `/md`, extractions) gardent leur fichier en mémoire jusqu'à leur fin. Deux limites
 protègent la mémoire ; au-delà, la réponse est un `429` avec `Retry-After` :
 - `zia.translation.async.queue-capacity` (`ZIA_TRANSLATION_ASYNC_QUEUE_CAPACITY`, 100) : jobs en attente ;

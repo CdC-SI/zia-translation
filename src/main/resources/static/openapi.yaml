@@ -15,6 +15,11 @@ paths:
   /pdf:
     post:
       summary: Submit an async PDF translation job
+      description: >
+        Every page of the translated PDF has an AI-translation footer in the target language. When the service runs
+        with `ZIA_SOURCE_LANGUAGE_ENABLED=true`, the model also gives the source language (its name in the target
+        language, taken from the first page that has one) and the footer names it, e.g.
+        "Traduction automatique réalisée par IA sur infrastructure sécurisée interne. Langue source détectée : Allemand".
       operationId: translateToPdf
       requestBody:
         required: true
@@ -118,6 +123,10 @@ paths:
   /md:
     post:
       summary: Submit an async Markdown translation job
+      description: >
+        Pages are separated by `<div style="page-break-after: always;"></div>`. When the service runs with
+        `ZIA_SOURCE_LANGUAGE_ENABLED=true`, the Markdown ends, after a blank line, with `<div class="zia-translation-footer">…</div>`:
+        the same text as the PDF footer, in an HTML block that a script can find and remove.
       operationId: translateToMarkdown
       requestBody:
         required: true
