@@ -221,7 +221,9 @@ public class TranslationService {
             } else {
                 tokenStream = Mono.fromCallable(() -> ocrService.extractText(renderPage(pages, index)))
                         .subscribeOn(Schedulers.boundedElastic())
-                        .flatMapMany(extractedText -> textTranslationService.translatePageStream(extractedText, targetLanguage));
+                        .flatMapMany(extractedText -> extractedText.isBlank()
+                                ? Flux.empty()
+                                : textTranslationService.translatePageStream(extractedText, targetLanguage));
             }
 
             StringBuilder accumulated = new StringBuilder();
@@ -355,7 +357,7 @@ public class TranslationService {
                 return textTranslationService.translatePageSingleStrategy(page, targetLanguage, renderAsMarkdown);
             }
             String extracted = ocrService.extractText(page);
-            return textTranslationService.translatePage(extracted, targetLanguage, renderAsMarkdown);
+            return extracted.isBlank() ? "" : textTranslationService.translatePage(extracted, targetLanguage, renderAsMarkdown);
         } catch (TranslationProcessingException ex) {
             throw ex;
         } catch (RuntimeException ex) {
