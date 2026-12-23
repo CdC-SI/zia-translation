@@ -207,7 +207,7 @@ public class TextTranslationService {
     /**
      * Holds tokens only while they could still form the {@link #NO_TEXT_MARKER} sentinel with optional
      * surrounding whitespace. As soon as the buffer diverges, it is flushed as-is and later tokens are
-     * forwarded unchanged. If the stream ends with only the marker and its padding, nothing is emitted.
+     * forwarded unchanged. Blank responses and padded markers emit nothing.
      */
     static Flux<String> suppressNoTextMarker(Flux<String> source) {
         return Flux.defer(() -> {
@@ -229,7 +229,7 @@ public class TextTranslationService {
                 }
             }).concatWith(Flux.defer(() -> {
                 String buffered = buffer.toString();
-                if (!passthrough[0] && !buffered.strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
+                if (!passthrough[0] && !buffered.isBlank() && !buffered.strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
                     return Flux.just(buffered);
                 }
                 return Flux.empty();

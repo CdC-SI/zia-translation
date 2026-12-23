@@ -304,6 +304,22 @@ class TextTranslationServiceTest {
     }
 
     @Test
+    void translatePageSingleStrategyStream_whitespaceOnlyChunks_emitNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \n", "\t"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_emptySource_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.empty());
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
     void translatePageSingleStrategyStream_cancelWhileBuffering_cancelsVisionStream() {
         TestPublisher<String> visionTokens = TestPublisher.create();
         TextTranslationService service = stubSingleStrategyStream(visionTokens.flux());
