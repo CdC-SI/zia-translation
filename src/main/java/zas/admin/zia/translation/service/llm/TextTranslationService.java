@@ -205,37 +205,35 @@ public class TextTranslationService {
     }
 
     /**
-     * Suppresses the {@link #NO_TEXT_MARKER} sentinel from a streamed answer without buffering more than its
-     * length: tokens are held only while the accumulated buffer could still be forming the marker. As soon as
-     * it diverges or grows past the marker's length, the buffer is flushed as-is and every later token is
-     * forwarded unchanged (live streaming resumes). If the stream ends with the buffer exactly equal to the
-     * marker, nothing is emitted.
+     * Holds tokens only while they could still form the {@link #NO_TEXT_MARKER} sentinel with optional
+     * surrounding whitespace. As soon as the buffer diverges, it is flushed as-is and later tokens are
+     * forwarded unchanged. If the stream ends with only the marker and its padding, nothing is emitted.
      */
     static Flux<String> suppressNoTextMarker(Flux<String> source) {
-        return Flux.create(sink -> {
+        return Flux.defer(() -> {
             StringBuilder buffer = new StringBuilder();
             boolean[] passthrough = {false};
-            source.subscribe(
-                    token -> {
-                        if (passthrough[0]) {
-                            sink.next(token);
-                            return;
-                        }
-                        buffer.append(token);
-                        boolean stillPrefix = buffer.length() <= NO_TEXT_MARKER.length()
-                                && NO_TEXT_MARKER.regionMatches(true, 0, buffer.toString(), 0, buffer.length());
-                        if (!stillPrefix) {
-                            passthrough[0] = true;
-                            sink.next(buffer.toString());
-                        }
-                    },
-                    sink::error,
-                    () -> {
-                        if (!passthrough[0] && !buffer.toString().strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
-                            sink.next(buffer.toString());
-                        }
-                        sink.complete();
-                    });
+            return source.<String>handle((token, sink) -> {
+                if (passthrough[0]) {
+                    sink.next(token);
+                    return;
+                }
+                buffer.append(token);
+                String buffered = buffer.toString();
+                String candidate = buffered.stripLeading();
+                boolean couldBeMarker = NO_TEXT_MARKER.regionMatches(true, 0, candidate, 0, candidate.length())
+                        || candidate.stripTrailing().equalsIgnoreCase(NO_TEXT_MARKER);
+                if (!couldBeMarker) {
+                    passthrough[0] = true;
+                    sink.next(buffered);
+                }
+            }).concatWith(Flux.defer(() -> {
+                String buffered = buffer.toString();
+                if (!passthrough[0] && !buffered.strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
+                    return Flux.just(buffered);
+                }
+                return Flux.empty();
+            }));
         });
     }
 

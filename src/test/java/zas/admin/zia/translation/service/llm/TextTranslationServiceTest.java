@@ -14,6 +14,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.util.MimeTypeUtils;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import zas.admin.zia.translation.service.ToolCallLimitReachedException;
 import zas.admin.zia.translation.service.glossary.AcronymLookupTool;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
@@ -284,6 +285,54 @@ class TextTranslationServiceTest {
                     .as("split at index " + split)
                     .verifyComplete();
         }
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerFollowedByNewlineChunk_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND", "\n"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerWithWhitespaceAcrossChunks_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("\n", "\t no_text_", "found ", "\r", "\n"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_cancelWhileBuffering_cancelsVisionStream() {
+        TestPublisher<String> visionTokens = TestPublisher.create();
+        TextTranslationService service = stubSingleStrategyStream(visionTokens.flux());
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .then(() -> visionTokens.next(" \n", "NO_TEXT_"))
+                .thenCancel()
+                .verify();
+
+        visionTokens.assertCancelled();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_incompleteMarkerAtCompletion_isForwardedUnchanged() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \n", "NO_TEXT_"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext(" \nNO_TEXT_")
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textAfterPaddedMarker_isForwardedUnchanged() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \t", "NO_TEXT_FOUND", "\n", "Text", " here"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext(" \tNO_TEXT_FOUND\nText")
+                .expectNext(" here")
+                .verifyComplete();
     }
 
     @Test
