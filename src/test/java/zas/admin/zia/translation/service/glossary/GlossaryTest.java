@@ -137,10 +137,10 @@ class GlossaryTest {
 
     @Test
     void bundledGlossary_hasTheDecidedForms() {
-        Glossary bundled = new Glossary(JsonMapper.builder().build(), new ClassPathResource("glossary/glossary_2026-10-20.json"));
+        Glossary bundled = new Glossary(JsonMapper.builder().build(), new ClassPathResource("glossary/glossary_2026-12-24.json"));
 
         // acronyms_2026-10-20.json's 1,664 concepts minus termdat:2656, whose only "acronym" is a TERMDAT note.
-        assertThat(bundled.size()).isEqualTo(1663);
+        assertThat(bundled.size()).isEqualTo(1828);
         assertThat(formsFor(bundled, "AHV", "de", "fr")).containsExactly("AVS");
         assertThat(formsFor(bundled, "IV", "de", "fr")).containsExactly("AI");
         assertThat(formsFor(bundled, "EL", "de", "fr")).containsExactly("PC");
