@@ -13,8 +13,10 @@ import org.springframework.test.web.servlet.MvcResult;
 import reactor.core.publisher.Flux;
 import zas.admin.zia.translation.service.InvalidDocumentException;
 import zas.admin.zia.translation.service.TranslationCapacityExceededException;
+import zas.admin.zia.translation.service.TranslationMetadataService;
 import zas.admin.zia.translation.service.TranslationService;
 import zas.admin.zia.translation.service.dto.TranslationJobResponse;
+import zas.admin.zia.translation.service.dto.TranslationMetadata;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.job.JobStatus;
 
@@ -26,6 +28,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
@@ -46,6 +49,9 @@ class TranslationControllerTest {
 
     @MockitoBean
     private TranslationService translationService;
+
+    @MockitoBean
+    private TranslationMetadataService metadataService;
 
     @Test
     void translateToPdf_validRequest_returns202AndJobId() throws Exception {
@@ -483,7 +489,26 @@ class TranslationControllerTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"text\":\"Bonjour\",\"targetLanguage\":\"de\"}"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.translatedText").value("Hallo"));
+                .andExpect(jsonPath("$.translatedText").value("Hallo"))
+                .andExpect(jsonPath("$.metadata").doesNotExist());
+        verifyNoInteractions(metadataService);
+    }
+
+    @Test
+    void translatePlainText_verbose_addsTheMetadata() throws Exception {
+        when(translationService.translatePlainText("Bonjour", "de")).thenReturn("Hallo");
+        when(metadataService.plainText("de"))
+                .thenReturn(new TranslationMetadata("Qwen3", "TRANSLATE_PLAIN", "a1b2c3d4", "de"));
+
+        mockMvc.perform(post("/api/translation/plain-text").param("verbose", "true")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"text\":\"Bonjour\",\"targetLanguage\":\"de\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.translatedText").value("Hallo"))
+                .andExpect(jsonPath("$.metadata.model").value("Qwen3"))
+                .andExpect(jsonPath("$.metadata.promptName").value("TRANSLATE_PLAIN"))
+                .andExpect(jsonPath("$.metadata.promptVersion").value("a1b2c3d4"))
+                .andExpect(jsonPath("$.metadata.targetLanguage").value("de"));
     }
 
     @Test

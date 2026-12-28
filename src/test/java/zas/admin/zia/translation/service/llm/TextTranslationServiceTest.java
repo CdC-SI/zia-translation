@@ -572,4 +572,15 @@ class TextTranslationServiceTest {
         when(requestSpec.stream()).thenReturn(streamResponseSpec);
         return requestSpec;
     }
+
+    @Test
+    void plainTextPromptVersionIsAShortHashThatChangesWithTheToolInstruction() {
+        String withoutTool = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty())
+                .plainTextPromptVersion();
+        String withTool = new TextTranslationService(llmClient, visionClient, imagePreprocessor,
+                Optional.of(acronymLookupTool)).plainTextPromptVersion();
+
+        assertThat(withoutTool).matches("[0-9a-f]{8}");
+        assertThat(withTool).matches("[0-9a-f]{8}").isNotEqualTo(withoutTool);
+    }
 }

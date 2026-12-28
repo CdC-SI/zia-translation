@@ -15,7 +15,11 @@ import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 import zas.admin.zia.translation.service.language.TargetLanguage;
 
 import java.awt.image.BufferedImage;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -41,6 +45,9 @@ public class TextTranslationService {
 
             %4$s
             """;
+
+    /** Name of the {@code /plain-text} prompt, returned with its version by {@code /plain-text?verbose=true}. */
+    public static final String PLAIN_TEXT_PROMPT_NAME = "TRANSLATE_PLAIN";
 
     private static final String TRANSLATE_PLAIN_PROMPT_TEMPLATE =
             """
@@ -131,6 +138,24 @@ public class TextTranslationService {
         String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
         return result != null ? result : "";
+    }
+
+    /**
+     * Version of the {@code /plain-text} prompt: the first 8 hex characters of the SHA-256 of its instructions (template,
+     * language instruction, acronym instruction when the tool is offered), without the text. It changes whenever the
+     * prompt is edited, so feedback can be compared before and after.
+     * <p>shortcut: a call retried without the tool (lookup cap reached) still reports the version with the tool
+     * instruction; give the retry its own version if those retries become frequent.
+     */
+    public String plainTextPromptVersion() {
+        String prompt = LANGUAGE_INSTRUCTION + TRANSLATE_PLAIN_PROMPT_TEMPLATE
+                + (acronymLookupTool.isPresent() ? ACRONYM_TOOL_INSTRUCTION : "");
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(prompt.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash, 0, 4);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is always available", e);
+        }
     }
 
     /**

@@ -20,7 +20,7 @@ Toutes les routes sont préfixées par le contexte `/zia-trad`. L'accès est ré
 | `POST /md` | Traduction asynchrone : renvoie un job, puis un fichier Markdown traduit. |
 | `GET /jobs/{jobId}/status`, `GET /jobs/{jobId}` | Statut du job, puis téléchargement du résultat (PDF ou Markdown). |
 | `POST /text` | Traduction d'un document, pages traduites renvoyées en flux SSE. |
-| `POST /plain-text` | Traduction synchrone d'un texte brut. |
+| `POST /plain-text` | Traduction synchrone d'un texte brut. Avec `?verbose=true`, la réponse ajoute `metadata` : modèle réellement servi (lu dans `/v1/models` de vLLM), nom et version du prompt, langue cible. |
 
 Deux stratégies existent :
 - `single` : le modèle vision lit et traduit en un seul appel ;
