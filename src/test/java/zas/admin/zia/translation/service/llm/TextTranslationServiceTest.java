@@ -286,7 +286,7 @@ class TextTranslationServiceTest {
         stubLlmClient("Bonjour le monde");
         TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
 
-        String result = service.translateText("Hello world", TargetLanguage.FR);
+        String result = service.translateText("Hello world", TargetLanguage.FR).text();
 
         assertThat(result).isEqualTo("Bonjour le monde");
     }
@@ -305,7 +305,7 @@ class TextTranslationServiceTest {
         when(llmClient.prompt()).thenReturn(requestSpec);
 
         TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
-        String result = service.translateText("Some text", TargetLanguage.FR);
+        String result = service.translateText("Some text", TargetLanguage.FR).text();
 
         assertThat(result).isEqualTo("Translated plain text");
         assertThat(promptCaptor.getValue())
@@ -326,7 +326,7 @@ class TextTranslationServiceTest {
         when(llmClient.prompt()).thenReturn(requestSpec);
 
         TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
-        String result = service.translateText("text", TargetLanguage.FR);
+        String result = service.translateText("text", TargetLanguage.FR).text();
 
         assertThat(result).isEmpty();
     }
@@ -448,9 +448,9 @@ class TextTranslationServiceTest {
         when(llmClient.prompt()).thenReturn(requestSpec);
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
 
-        String result = withTool().translateText("L'AVS", TargetLanguage.DE);
+        TextTranslationService.Translation result = withTool().translateText("L'AVS", TargetLanguage.DE);
 
-        assertThat(result).isEqualTo("Die AHV");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Die AHV", true));
         verify(requestSpec).user(promptCaptor.capture());
         verify(requestSpec).tools(acronymLookupTool);
         verify(requestSpec).toolContext(Map.of(AcronymLookupTool.TARGET_LANGUAGE, "de"));
@@ -507,9 +507,9 @@ class TextTranslationServiceTest {
         when(llmClient.prompt()).thenReturn(withToolSpec, withoutToolSpec);
         ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
 
-        String result = withTool().translateText("L'AVS", TargetLanguage.DE);
+        TextTranslationService.Translation result = withTool().translateText("L'AVS", TargetLanguage.DE);
 
-        assertThat(result).isEqualTo("Die AHV");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Die AHV", false));
         verify(withToolSpec).tools(acronymLookupTool);
         verify(withoutToolSpec, never()).tools(any());
         verify(withoutToolSpec, never()).toolContext(any());
@@ -575,10 +575,8 @@ class TextTranslationServiceTest {
 
     @Test
     void plainTextPromptVersionIsAShortHashThatChangesWithTheToolInstruction() {
-        String withoutTool = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty())
-                .plainTextPromptVersion();
-        String withTool = new TextTranslationService(llmClient, visionClient, imagePreprocessor,
-                Optional.of(acronymLookupTool)).plainTextPromptVersion();
+        String withoutTool = withTool().plainTextPromptVersion(false);
+        String withTool = withTool().plainTextPromptVersion(true);
 
         assertThat(withoutTool).matches("[0-9a-f]{8}");
         assertThat(withTool).matches("[0-9a-f]{8}").isNotEqualTo(withoutTool);

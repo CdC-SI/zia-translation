@@ -85,6 +85,12 @@ public class TextTranslationService {
             - If the tool does not find an acronym, translate it as you normally would.
             """;
 
+    /**
+     * A translation and the prompt variant that produced it: {@code withAcronymTool} is false when the tool is disabled
+     * or when the text comes from the retry without it (lookup cap reached).
+     */
+    public record Translation(String text, boolean withAcronymTool) { }
+
     private static final Logger log = LoggerFactory.getLogger(TextTranslationService.class);
 
     private final ChatClient llmClient;
@@ -124,9 +130,8 @@ public class TextTranslationService {
      */
     public String translatePage(String extractedText, TargetLanguage targetLanguage, boolean renderAsMarkdown) {
         String template = renderAsMarkdown ? TRANSLATE_PROMPT_TEMPLATE : TRANSLATE_PLAIN_PROMPT_TEMPLATE;
-        String result = call(llmClient, buildPrompt(template, targetLanguage, extractedText), null,
-                acronymToolLanguage(targetLanguage));
-        return result != null ? result : "";
+        return call(llmClient, buildPrompt(template, targetLanguage, extractedText), null,
+                acronymToolLanguage(targetLanguage)).text();
     }
 
     /**
@@ -135,21 +140,20 @@ public class TextTranslationService {
     public String translatePageSingleStrategy(BufferedImage pageImage, TargetLanguage targetLanguage, boolean renderAsMarkdown) {
         String promptTemplate = renderAsMarkdown ? SINGLE_STRATEGY_PROMPT_TEMPLATE : SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE;
         Media media = imagePreprocessor.toMedia(pageImage);
-        String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
-                acronymToolLanguage(targetLanguage));
-        return result != null ? result : "";
+        return call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
+                acronymToolLanguage(targetLanguage)).text();
     }
 
     /**
      * Version of the {@code /plain-text} prompt: the first 8 hex characters of the SHA-256 of its instructions (template,
-     * language instruction, acronym instruction when the tool is offered), without the text. It changes whenever the
-     * prompt is edited, so feedback can be compared before and after.
-     * <p>shortcut: a call retried without the tool (lookup cap reached) still reports the version with the tool
-     * instruction; give the retry its own version if those retries become frequent.
+     * language instruction, acronym instruction when used), without the text. It changes whenever the prompt is edited,
+     * so feedback can be compared before and after.
+     *
+     * @param withAcronymTool the variant that produced the translation, see {@link Translation#withAcronymTool()}
      */
-    public String plainTextPromptVersion() {
+    public String plainTextPromptVersion(boolean withAcronymTool) {
         String prompt = LANGUAGE_INSTRUCTION + TRANSLATE_PLAIN_PROMPT_TEMPLATE
-                + (acronymLookupTool.isPresent() ? ACRONYM_TOOL_INSTRUCTION : "");
+                + (withAcronymTool ? ACRONYM_TOOL_INSTRUCTION : "");
         try {
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(prompt.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hash, 0, 4);
@@ -161,10 +165,9 @@ public class TextTranslationService {
     /**
      * Translates a single plain text in one blocking (non-streamed) LLM call.
      */
-    public String translateText(String text, TargetLanguage targetLanguage) {
-        String result = call(llmClient, buildPrompt(TRANSLATE_PLAIN_PROMPT_TEMPLATE, targetLanguage, text), null,
+    public Translation translateText(String text, TargetLanguage targetLanguage) {
+        return call(llmClient, buildPrompt(TRANSLATE_PLAIN_PROMPT_TEMPLATE, targetLanguage, text), null,
                 acronymToolLanguage(targetLanguage));
-        return result != null ? result : "";
     }
 
     /**
@@ -188,21 +191,25 @@ public class TextTranslationService {
      * One translation call, with the acronym tool when enabled. When the model goes over the lookup cap (it keeps
      * calling the tool instead of translating), the translation is made again once, without the tool.
      */
-    private String call(ChatClient client, String prompt, Media media, Optional<String> toolLanguage) {
+    private Translation call(ChatClient client, String prompt, Media media, Optional<String> toolLanguage) {
         if (toolLanguage.isEmpty()) {
-            return request(client, prompt, media).call().content();
+            return translation(request(client, prompt, media), false);
         }
         try {
-            return withAcronymTool(request(client, withToolInstruction(prompt, toolLanguage), media), toolLanguage)
-                    .call()
-                    .content();
+            return translation(
+                    withAcronymTool(request(client, withToolInstruction(prompt, toolLanguage), media), toolLanguage), true);
         } catch (RuntimeException exception) {
             if (!isToolCallLimitExceeded(exception)) {
                 throw exception;
             }
             logToolLimitFallback(exception);
-            return request(client, prompt, media).call().content();
+            return translation(request(client, prompt, media), false);
         }
+    }
+
+    private static Translation translation(ChatClient.ChatClientRequestSpec request, boolean withAcronymTool) {
+        String text = request.call().content();
+        return new Translation(text != null ? text : "", withAcronymTool);
     }
 
     /** Streaming counterpart of {@link #call}: the tool rounds stream no token, so the fallback starts clean. */

@@ -242,11 +242,13 @@ public class TranslationService {
         }
     }
 
-    public String translatePlainText(String text, String targetLanguage) {
+    /** Translates a plain text; the result also says which prompt variant produced it. */
+    public TextTranslationService.Translation translatePlainText(String text, String targetLanguage) {
         validateText(text);
         TargetLanguage language = targetLanguageResolver.resolve(targetLanguage);
         try {
-            return textTranslationService.translateText(text, language).strip();
+            TextTranslationService.Translation translation = textTranslationService.translateText(text, language);
+            return new TextTranslationService.Translation(translation.text().strip(), translation.withAcronymTool());
         } catch (RuntimeException ex) {
             throw new TranslationProcessingException("Failed to process text translation.", ex);
         }

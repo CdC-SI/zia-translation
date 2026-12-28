@@ -19,6 +19,7 @@ import zas.admin.zia.translation.service.dto.TranslationJobResponse;
 import zas.admin.zia.translation.service.dto.TranslationMetadata;
 import zas.admin.zia.translation.service.dto.TranslationStreamEvent;
 import zas.admin.zia.translation.service.job.JobStatus;
+import zas.admin.zia.translation.service.llm.TextTranslationService;
 
 import zas.admin.zia.translation.service.TranslationStrategy;
 
@@ -483,7 +484,8 @@ class TranslationControllerTest {
 
     @Test
     void translatePlainText_validRequest_returns200WithTranslatedText() throws Exception {
-        when(translationService.translatePlainText("Bonjour", "de")).thenReturn("Hallo");
+        when(translationService.translatePlainText("Bonjour", "de"))
+                .thenReturn(new TextTranslationService.Translation("Hallo", false));
 
         mockMvc.perform(post("/api/translation/plain-text")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -496,8 +498,9 @@ class TranslationControllerTest {
 
     @Test
     void translatePlainText_verbose_addsTheMetadata() throws Exception {
-        when(translationService.translatePlainText("Bonjour", "de")).thenReturn("Hallo");
-        when(metadataService.plainText("de"))
+        when(translationService.translatePlainText("Bonjour", "de"))
+                .thenReturn(new TextTranslationService.Translation("Hallo", false));
+        when(metadataService.plainText("de", false))
                 .thenReturn(new TranslationMetadata("Qwen3", "TRANSLATE_PLAIN", "a1b2c3d4", "de"));
 
         mockMvc.perform(post("/api/translation/plain-text").param("verbose", "true")
@@ -542,7 +545,8 @@ class TranslationControllerTest {
 
     @Test
     void translatePlainText_missingTargetLanguage_returns200WithDefaultLanguageTranslation() throws Exception {
-        when(translationService.translatePlainText("Hello", null)).thenReturn("Bonjour");
+        when(translationService.translatePlainText("Hello", null))
+                .thenReturn(new TextTranslationService.Translation("Bonjour", false));
 
         mockMvc.perform(post("/api/translation/plain-text")
                         .contentType(MediaType.APPLICATION_JSON)

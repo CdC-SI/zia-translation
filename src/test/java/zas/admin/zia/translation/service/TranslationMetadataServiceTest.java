@@ -38,14 +38,16 @@ class TranslationMetadataServiceTest {
 
     @Test
     void plainTextReportsTheRealModelNameThePromptAndTheTargetLanguage() {
-        when(textTranslationService.plainTextPromptVersion()).thenReturn("a1b2c3d4");
+        when(textTranslationService.plainTextPromptVersion(true)).thenReturn("a1b2c3d4");
+        when(textTranslationService.plainTextPromptVersion(false)).thenReturn("e5f6a7b8");
         server.expect(requestTo("http://vllm:8000/v1/models")).andExpect(method(HttpMethod.GET))
                 .andExpect(header("Authorization", "Bearer key"))
                 .andRespond(withSuccess(MODELS, MediaType.APPLICATION_JSON));
         var service = service("key");
 
-        assertThat(service.plainText("Deutsch"))
+        assertThat(service.plainText("Deutsch", true))
                 .isEqualTo(new TranslationMetadata("Qwen3.8-Flash-Next-NVFP4", "TRANSLATE_PLAIN", "a1b2c3d4", "de"));
+        assertThat(service.plainText("Deutsch", false).promptVersion()).isEqualTo("e5f6a7b8");
         assertThat(service.modelName()).as("cached: a single call to /v1/models").isEqualTo("Qwen3.8-Flash-Next-NVFP4");
         server.verify();
     }

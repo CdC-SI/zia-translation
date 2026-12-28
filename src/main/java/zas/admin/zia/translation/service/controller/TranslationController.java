@@ -23,6 +23,7 @@ import zas.admin.zia.translation.service.TranslationStrategy;
 import zas.admin.zia.translation.service.config.TranslatorAccess;
 import zas.admin.zia.translation.service.dto.*;
 import zas.admin.zia.translation.service.job.JobStatus;
+import zas.admin.zia.translation.service.llm.TextTranslationService;
 
 import java.io.IOException;
 import java.util.Map;
@@ -159,10 +160,10 @@ class TranslationController {
         log.info("Received synchronous plain-text translation request to language '{}' (text length={})",
                 sanitizeForLog(targetLanguage), text != null ? text.length() : 0);
 
-        String translatedText = translationService.translatePlainText(text, targetLanguage);
+        TextTranslationService.Translation translation = translationService.translatePlainText(text, targetLanguage);
 
-        return ResponseEntity.ok(new PlainTextTranslationResponse(translatedText,
-                verbose ? metadataService.plainText(targetLanguage) : null));
+        return ResponseEntity.ok(new PlainTextTranslationResponse(translation.text(),
+                verbose ? metadataService.plainText(targetLanguage, translation.withAcronymTool()) : null));
     }
 
     private static String sanitizeForLog(String value) {

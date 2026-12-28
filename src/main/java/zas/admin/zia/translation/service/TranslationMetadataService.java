@@ -65,9 +65,11 @@ public class TranslationMetadataService {
         this.targetLanguageResolver = targetLanguageResolver;
     }
 
-    public TranslationMetadata plainText(String targetLanguage) {
+    /** @param withAcronymTool the prompt variant that produced the translation */
+    public TranslationMetadata plainText(String targetLanguage, boolean withAcronymTool) {
         return new TranslationMetadata(modelName(), TextTranslationService.PLAIN_TEXT_PROMPT_NAME,
-                textTranslationService.plainTextPromptVersion(), targetLanguageResolver.resolve(targetLanguage).code());
+                textTranslationService.plainTextPromptVersion(withAcronymTool),
+                targetLanguageResolver.resolve(targetLanguage).code());
     }
 
     synchronized String modelName() {
