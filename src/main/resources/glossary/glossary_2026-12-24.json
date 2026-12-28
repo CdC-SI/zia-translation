@@ -18293,7 +18293,8 @@
           "full_name": "Ordonnance du 15 janvier 1971 sur les prestations complémentaires à l'assurance-vieillesse, survivants et invalidité",
           "definition": null,
           "detect": [
-            "OPC-AVS/AI"
+            "OPC-AVS/AI",
+            "OPC-AVS"
           ],
           "detect_full_names": [
             "Ordonnance du 15 janvier 1971 sur les prestations complémentaires à l'assurance-vieillesse, survivants et invalidité"
@@ -18304,7 +18305,8 @@
           "full_name": "Ordinanza del 15 gennaio 1971 sulle prestazioni complementari all'assicurazione per la vecchiaia, i superstiti e l'invalidità",
           "definition": null,
           "detect": [
-            "OPC-AVS/AI"
+            "OPC-AVS/AI",
+            "OPC-AVS"
           ],
           "detect_full_names": [
             "Ordinanza del 15 gennaio 1971 sulle prestazioni complementari all'assicurazione per la vecchiaia, i superstiti e l'invalidità"
@@ -82918,7 +82920,7 @@
       "languages": {
         "de": {
           "acronym": "FlüB",
-          "full_name": null,
+          "full_name": "Bundesbeschluss vom 4. Oktober 1962 über die Rechtsstellung der Flüchtlinge und Staatenlosen in der Alters-, Hinterlassenen- und Invalidenversicherung",
           "definition": null,
           "detect": [
             "FlüB"
@@ -82926,13 +82928,13 @@
           "detect_full_names": []
         },
         "fr": {
-          "acronym": null,
-          "full_name": "Aréf",
+          "acronym": "Aréf",
+          "full_name": "Arrêté fédéral du 4 octobre 1962 concernant le statut des réfugiés et des apatrides dans l'assurance-vieillesse et survivants et dans l'assurance-invalidité",
           "definition": null,
-          "detect": [],
-          "detect_full_names": [
+          "detect": [
             "Aréf"
-          ]
+          ],
+          "detect_full_names": []
         }
       }
     },

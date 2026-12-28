@@ -23,7 +23,7 @@ class GlossaryTest {
 
     @Test
     void load_readsEveryConceptOfTheFile() {
-        assertThat(glossary.size()).isEqualTo(10);
+        assertThat(glossary.size()).isEqualTo(12);
     }
 
     @Test
