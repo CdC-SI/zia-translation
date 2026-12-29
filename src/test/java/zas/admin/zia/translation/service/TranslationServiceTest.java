@@ -3,6 +3,8 @@ package zas.admin.zia.translation.service;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockMultipartFile;
@@ -24,6 +26,8 @@ import zas.admin.zia.translation.service.language.TargetLanguageResolver;
 import zas.admin.zia.translation.service.parser.DocumentParser;
 import zas.admin.zia.translation.service.parser.PageLayout;
 import zas.admin.zia.translation.service.parser.TestDocumentPages;
+import zas.admin.zia.translation.service.llm.PageTranslation;
+import zas.admin.zia.translation.service.pdf.PdfFooterTexts;
 import zas.admin.zia.translation.service.pdf.PdfGenerationService;
 import zas.admin.zia.translation.service.storage.MarkdownStorageService;
 import zas.admin.zia.translation.service.storage.PdfStorageService;
@@ -44,12 +48,15 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
 class TranslationServiceTest {
 
     private static final byte[] PDF_BYTES = {'%', 'P', 'D', 'F', '-', '1', '.', '4'};
+    private static final PdfFooterTexts FOOTERS = new PdfFooterTexts("Traduit par IA.", "", "", "",
+            "Langue source détectée : {source_language}", "", "", "");
 
     @Mock
     private DocumentParser pdfParser;
@@ -90,12 +97,12 @@ class TranslationServiceTest {
         dualService = new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "dual", "10MB", 20000, 1);
+                "dual", "10MB", 20000, 1, FOOTERS, false);
 
         singleService = new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "single", "10MB", 20000, 1);
+                "single", "10MB", 20000, 1, FOOTERS, false);
     }
 
     // --- validation ---
@@ -121,7 +128,7 @@ class TranslationServiceTest {
         TranslationService service = new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "dual", "1KB", 20000, 1);
+                "dual", "1KB", 20000, 1, FOOTERS, false);
         byte[] bigContent = new byte[2048];
         bigContent[0] = '%'; bigContent[1] = 'P'; bigContent[2] = 'D'; bigContent[3] = 'F';
         MockMultipartFile file = new MockMultipartFile("file", "big.pdf", "application/pdf", bigContent);
@@ -366,7 +373,7 @@ class TranslationServiceTest {
         TranslationService service = new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "dual", "10MB", 10, 1);
+                "dual", "10MB", 10, 1, FOOTERS, false);
 
         assertThatThrownBy(() -> service.translatePlainText("This text is way too long", "fr"))
                 .isInstanceOf(InvalidDocumentException.class)
@@ -412,6 +419,25 @@ class TranslationServiceTest {
                     assertThat(error).hasCauseInstanceOf(ImagePreprocessingException.class);
                 })
                 .verify();
+    }
+
+    @Test
+    void translateToTextStream_dualStrategy_skipsBlankOcrAndContinues() throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2);
+        when(pdfParser.open(any())).thenReturn(pages);
+        when(ocrService.extractText(pages.image(0))).thenReturn(" \n\t");
+        when(ocrService.extractText(pages.image(1))).thenReturn("text");
+        when(textTranslationService.translatePageStream("text", TargetLanguage.FR)).thenReturn(Flux.just("Texte"));
+
+        StepVerifier.create(dualService.translateToTextStream(
+                        new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null))
+                .expectNext(new TranslationStreamEvent.PageComplete(1, ""),
+                        new TranslationStreamEvent.Token(2, "Texte"),
+                        new TranslationStreamEvent.PageComplete(2, "Texte"))
+                .verifyComplete();
+
+        verify(textTranslationService).translatePageStream("text", TargetLanguage.FR);
+        verifyNoMoreInteractions(textTranslationService);
     }
 
     @Test
@@ -483,7 +509,7 @@ class TranslationServiceTest {
         assertThatThrownBy(() -> new TranslationService(
                 List.of(pdfParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "invalid-strategy", "10MB", 20000, 1))
+                "invalid-strategy", "10MB", 20000, 1, FOOTERS, false))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("invalid-strategy");
     }
@@ -642,7 +668,7 @@ class TranslationServiceTest {
         return new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), executor, memoryBudget,
-                "dual", "10MB", 20000, 1);
+                "dual", "10MB", 20000, 1, FOOTERS, false);
     }
 
     private static Executor rejectingExecutor() {
@@ -735,6 +761,131 @@ class TranslationServiceTest {
         assertThat(pages.isClosed()).isTrue();
     }
 
+    // --- source language (zia.translation.source-language.enabled) ---
+
+    private TranslationService sourceLanguageService(String strategy) {
+        return new TranslationService(
+                List.of(pdfParser, imageParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
+                translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
+                strategy, "10MB", 20000, 1, FOOTERS, true);
+    }
+
+    @Test
+    void submitPdfTranslation_sourceLanguageEnabled_dual_passesPageOneLanguageToPdfGeneration() throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2);
+        when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
+                new TranslationJob("job-src", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.PDF));
+        when(pdfParser.open(any())).thenReturn(pages);
+        when(ocrService.extractText(pages.image(0))).thenReturn("text1");
+        when(ocrService.extractText(pages.image(1))).thenReturn("text2");
+        when(textTranslationService.translatePageWithLanguage("text1", TargetLanguage.FR))
+                .thenReturn(new PageTranslation("# Un", "Allemand"));
+        when(textTranslationService.translatePageWithLanguage("text2", TargetLanguage.FR))
+                .thenReturn(new PageTranslation("# Deux", "Italien"));
+        when(pdfGenerationService.generatePdf(any(), any(), any(), any())).thenReturn(new byte[]{1});
+
+        sourceLanguageService("dual").submitPdfTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        verify(pdfGenerationService).generatePdf(eq(List.of("# Un", "# Deux")), any(), eq(TargetLanguage.FR), eq("Allemand"));
+        verify(textTranslationService, never()).translatePage(any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
+        verify(translationJobStore).markCompleted("job-src");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void submitPdfTranslation_dualStrategy_keepsBlankOcrPage(boolean sourceLanguageEnabled) throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2);
+        when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
+                new TranslationJob("job-blank", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.PDF));
+        when(pdfParser.open(any())).thenReturn(pages);
+        when(ocrService.extractText(pages.image(0))).thenReturn(" \n\t");
+        when(ocrService.extractText(pages.image(1))).thenReturn("text");
+        if (sourceLanguageEnabled) {
+            when(textTranslationService.translatePageWithLanguage("text", TargetLanguage.FR))
+                    .thenReturn(new PageTranslation("# Texte", "Allemand"));
+            when(pdfGenerationService.generatePdf(any(), any(), any(), any())).thenReturn(new byte[]{1});
+        } else {
+            when(textTranslationService.translatePage("text", TargetLanguage.FR, true)).thenReturn("# Texte");
+            when(pdfGenerationService.generatePdf(any(), any(), any())).thenReturn(new byte[]{1});
+        }
+
+        TranslationService service = sourceLanguageEnabled ? sourceLanguageService("dual") : dualService;
+        service.submitPdfTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        List<String> translatedPages = List.of("", "# Texte");
+        if (sourceLanguageEnabled) {
+            verify(pdfGenerationService).generatePdf(eq(translatedPages), any(), eq(TargetLanguage.FR), eq("Allemand"));
+            verify(textTranslationService).translatePageWithLanguage("text", TargetLanguage.FR);
+        } else {
+            verify(pdfGenerationService).generatePdf(eq(translatedPages), any(), eq(TargetLanguage.FR));
+            verify(textTranslationService).translatePage("text", TargetLanguage.FR, true);
+        }
+        verifyNoMoreInteractions(textTranslationService);
+        verify(translationJobStore).markCompleted("job-blank");
+    }
+
+    @Test
+    void submitPdfTranslation_sourceLanguageEnabled_single_usesTheVisionCallWithLanguage() throws IOException {
+        when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
+                new TranslationJob("job-src-single", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.PDF));
+        when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(1));
+        when(textTranslationService.translatePageSingleStrategyWithLanguage(any(), eq(TargetLanguage.FR)))
+                .thenReturn(new PageTranslation("# Un", "Allemand"));
+        when(pdfGenerationService.generatePdf(any(), any(), any(), any())).thenReturn(new byte[]{1});
+
+        sourceLanguageService("single").submitPdfTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        verify(pdfGenerationService).generatePdf(eq(List.of("# Un")), any(), eq(TargetLanguage.FR), eq("Allemand"));
+        verify(ocrService, never()).extractText(any());
+    }
+
+    @Test
+    void submitMarkdownTranslation_sourceLanguageEnabled_appendsOneFooterDivAtTheEnd() throws IOException {
+        when(translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN)).thenReturn(
+                new TranslationJob("job-src-md", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.MARKDOWN));
+        when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(2));
+        when(ocrService.extractText(any())).thenReturn("text1", "text2");
+        when(textTranslationService.translatePageWithLanguage(any(), eq(TargetLanguage.FR)))
+                .thenReturn(new PageTranslation("# Un", "Allemand"), new PageTranslation("# Deux", null));
+
+        sourceLanguageService("dual").submitMarkdownTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        verify(markdownStorageService).store(eq("job-src-md"), eq(("# Un\n\n<div style=\"page-break-after: always;\"></div>\n\n# Deux"
+                + "\n\n<div class=\"zia-translation-footer\">Langue source détectée : Allemand</div>\n")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        verify(translationJobStore).markCompleted("job-src-md");
+    }
+
+    @Test
+    void submitMarkdownTranslation_sourceLanguageUnknown_footerDivHoldsTheGenericFooter() throws IOException {
+        when(translationJobStore.createPendingJob(JobOutputFormat.MARKDOWN)).thenReturn(
+                new TranslationJob("job-src-unknown", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.MARKDOWN));
+        when(pdfParser.open(any())).thenReturn(TestDocumentPages.of(1));
+        when(ocrService.extractText(any())).thenReturn("text");
+        when(textTranslationService.translatePageWithLanguage(any(), eq(TargetLanguage.FR)))
+                .thenReturn(new PageTranslation("# Un", null));
+
+        sourceLanguageService("dual").submitMarkdownTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        verify(markdownStorageService).store(eq("job-src-unknown"),
+                eq("# Un\n\n<div class=\"zia-translation-footer\">Traduit par IA.</div>\n"
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    }
+
+    @Test
+    void sourceLanguage_pageOneFirst_thenTheFirstPageThatHasOne() {
+        assertThat(TranslationService.sourceLanguage(List.of(
+                new PageTranslation("a", "Allemand"), new PageTranslation("b", "Italien")))).isEqualTo("Allemand");
+        assertThat(TranslationService.sourceLanguage(List.of(
+                new PageTranslation("", " "), new PageTranslation("b", "Italien")))).isEqualTo("Italien");
+        assertThat(TranslationService.sourceLanguage(List.of(new PageTranslation("a", null)))).isNull();
+    }
+
     @Test
     void translateToTextStream_closesTheDocumentAtTheEnd() throws IOException {
         TestDocumentPages pages = TestDocumentPages.of(2);
@@ -768,7 +919,7 @@ class TranslationServiceTest {
         return new TranslationService(
                 List.of(pdfParser, imageParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                strategy, "10MB", 20000, pagesInFlight);
+                strategy, "10MB", 20000, pagesInFlight, FOOTERS, false);
     }
 
     /** Page number (from 1) of a TestDocumentPages image: each page image holds its number in its single pixel. */
@@ -948,7 +1099,7 @@ class TranslationServiceTest {
         assertThatThrownBy(() -> new TranslationService(
                 List.of(pdfParser, imageParser, duplicateParser), ocrService, textTranslationService, PREPROCESSOR, pdfGenerationService,
                 translationJobStore, pdfStorageService, markdownStorageService, new TargetLanguageResolver("fr"), Runnable::run, memoryBudget,
-                "dual", "10MB", 20000, 1))
+                "dual", "10MB", 20000, 1, FOOTERS, false))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Duplicate parser mapping for MIME type 'image/png'");
     }

@@ -14,12 +14,19 @@ import java.awt.image.BufferedImage;
 @Service
 public class OcrExtractionService {
 
+    // Seen in production: an image with no readable text made the model describe the image instead of
+    // transcribing it, or ramble until it hit its token cap. Asking it to return nothing was tried first,
+    // but models rarely emit a truly empty answer; a concrete marker to output instead is followed reliably.
+    private static final String NO_TEXT_MARKER = "NO_TEXT_FOUND";
+
     private static final String OCR_PROMPT =
             """
-            Extract all the text from this image exactly as it appears.
+            Transcribe only the text that is visibly printed or written in this image, exactly as it appears.
+            Do not describe the image, infer text, or guess at illegible content.
             Preserve the document structure using Markdown: use headings (#, ##, etc.) for titles,
             pipe-delimited tables (| col1 | col2 |) for tabular data, and bullet lists (- item) for lists.
             Return only the extracted text in Markdown format, without any commentary.
+            If the image has no readable text, output exactly this and nothing else: NO_TEXT_FOUND
             """;
 
     private final ChatClient visionClient;
@@ -61,6 +68,7 @@ public class OcrExtractionService {
                 .advisors(advisors -> advisors.param(ContentLogging.DISABLED, confidential))
                 .call()
                 .content();
-        return text != null ? text : "";
+        String stripped = text == null ? "" : text.strip();
+        return stripped.isEmpty() || stripped.equalsIgnoreCase(NO_TEXT_MARKER) ? "" : text;
     }
 }

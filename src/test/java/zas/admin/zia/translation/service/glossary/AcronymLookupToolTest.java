@@ -66,6 +66,20 @@ class AcronymLookupToolTest {
                 .containsExactly("AHV", "IV");
     }
 
+    @Test
+    void lookupAcronyms_keepsSlashFormsTheGlossaryKnowsWhole() {
+        List<AcronymLookupTool.AcronymLookupResult> toFrench =
+                tool.lookupAcronyms(List.of(" WL VA/IK ", "AHV/IV"), "DE", context("fr"));
+        List<AcronymLookupTool.AcronymLookupResult> toGerman =
+                tool.lookupAcronyms(List.of("D CA/CI", "AVS/AI"), "FR", context("de"));
+
+        assertThat(toFrench).extracting(AcronymLookupTool.AcronymLookupResult::acronym)
+                .containsExactly("WL VA/IK", "AHV", "IV");
+        assertThat(toFrench.getFirst().candidates().getFirst().targetForms()).containsExactly("D CA/CI");
+        assertThat(toGerman).extracting(AcronymLookupTool.AcronymLookupResult::acronym)
+                .containsExactly("D CA/CI", "AVS", "AI");
+        assertThat(toGerman.getFirst().candidates().getFirst().targetForms()).containsExactly("WL VA/IK");
+    }
 
     @Test
     void lookupAcronyms_nullList_returnsEmpty() {

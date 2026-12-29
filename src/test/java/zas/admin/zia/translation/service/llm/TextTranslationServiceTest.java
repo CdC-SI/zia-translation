@@ -14,6 +14,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.util.MimeTypeUtils;
 import reactor.core.publisher.Flux;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import zas.admin.zia.translation.service.ToolCallLimitReachedException;
 import zas.admin.zia.translation.service.glossary.AcronymLookupTool;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
@@ -99,6 +100,42 @@ class TextTranslationServiceTest {
         List<String> result = List.of(service.translatePageSingleStrategy(PAGE, TargetLanguage.FR, true));
 
         assertThat(result).containsExactly("Translated via vision");
+    }
+
+    @Test
+    void translatePageSingleStrategy_blankResponse_returnsEmptyString() {
+        stubImagePreprocessor();
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(" \n\t");
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+        List<String> result = List.of(service.translatePageSingleStrategy(PAGE, TargetLanguage.FR, true));
+
+        assertThat(result).containsExactly("");
+    }
+
+    @Test
+    void translatePageSingleStrategy_noTextMarker_returnsEmptyString() {
+        stubImagePreprocessor();
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(" no_text_found \n");
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+        List<String> result = List.of(service.translatePageSingleStrategy(PAGE, TargetLanguage.FR, true));
+
+        assertThat(result).containsExactly("");
     }
 
     @Test
@@ -227,6 +264,128 @@ class TextTranslationServiceTest {
                 .expectNext("Token1")
                 .expectNext("Token2")
                 .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerSentAsOneToken_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerSplitAcrossEveryBoundary_emitsNothing() {
+        String marker = "NO_TEXT_FOUND";
+        for (int split = 1; split < marker.length(); split++) {
+            TextTranslationService service =
+                    stubSingleStrategyStream(Flux.just(marker.substring(0, split), marker.substring(split)));
+
+            StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                    .as("split at index " + split)
+                    .verifyComplete();
+        }
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerFollowedByNewlineChunk_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND", "\n"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_markerWithWhitespaceAcrossChunks_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("\n", "\t no_text_", "found ", "\r", "\n"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_whitespaceOnlyChunks_emitNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \n", "\t"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_emptySource_emitsNothing() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.empty());
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_cancelWhileBuffering_cancelsVisionStream() {
+        TestPublisher<String> visionTokens = TestPublisher.create();
+        TextTranslationService service = stubSingleStrategyStream(visionTokens.flux());
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .then(() -> visionTokens.next(" \n", "NO_TEXT_"))
+                .thenCancel()
+                .verify();
+
+        visionTokens.assertCancelled();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_incompleteMarkerAtCompletion_isForwardedUnchanged() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \n", "NO_TEXT_"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext(" \nNO_TEXT_")
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textAfterPaddedMarker_isForwardedUnchanged() {
+        TextTranslationService service = stubSingleStrategyStream(Flux.just(" \t", "NO_TEXT_FOUND", "\n", "Text", " here"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext(" \tNO_TEXT_FOUND\nText")
+                .expectNext(" here")
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textSharingMarkerPrefix_isForwardedUnchanged() {
+        // "NO_TEXT_FOUND" is exactly the marker's length, so the filter is still buffering when the second
+        // token arrives; both tokens are then flushed together as soon as the combined buffer exceeds it.
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("NO_TEXT_FOUND", "ATION: some text"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext("NO_TEXT_FOUNDATION: some text")
+                .verifyComplete();
+    }
+
+    @Test
+    void translatePageSingleStrategyStream_textDivergingEarly_isForwardedUnchanged() {
+        // "No" alone is still a case-insensitive prefix of "NO_TEXT_FOUND", so the filter keeps buffering
+        // through the first token; it diverges once " readable" is appended, flushing both held tokens together.
+        TextTranslationService service = stubSingleStrategyStream(Flux.just("No", " readable", " text here"));
+
+        StepVerifier.create(service.translatePageSingleStrategyStream(PAGE, TargetLanguage.DE))
+                .expectNext("No readable")
+                .expectNext(" text here")
+                .verifyComplete();
+    }
+
+    private TextTranslationService stubSingleStrategyStream(Flux<String> tokens) {
+        stubImagePreprocessor();
+        ChatClient.StreamResponseSpec streamResponseSpec = mock(ChatClient.StreamResponseSpec.class);
+        when(streamResponseSpec.content()).thenReturn(tokens);
+
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class);
+        when(requestSpec.messages(any(Message.class))).thenReturn(requestSpec);
+        when(requestSpec.stream()).thenReturn(streamResponseSpec);
+
+        when(visionClient.prompt()).thenReturn(requestSpec);
+
+        return new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
     }
 
     @Test
@@ -551,6 +710,140 @@ class TextTranslationServiceTest {
 
     private static ToolCallLimitReachedException toolLimitExceeded() {
         return new ToolCallLimitReachedException("cap reached");
+    }
+
+    // --- translation with source language (/pdf and /md jobs) ---
+
+    private static final String JSON_ANSWER =
+            "{\"translatedText\": \"# Titre\\n\\nTexte\", \"detectedLanguage\": \"Allemand\", \"targetLanguage\": \"French\"}";
+
+    private static ChatClient.ChatClientRequestSpec selfReturningCallSpec(String first, String second) {
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(first, second);
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+        return requestSpec;
+    }
+
+    @Test
+    void translatePageWithLanguage_parsesTheJsonAnswer_askedInThePromptByDefault() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec(JSON_ANSWER);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageWithLanguage("# Titel\n\nText", TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre\n\nTexte", "Allemand"));
+        verify(requestSpec).user(promptCaptor.capture());
+        verify(requestSpec, never()).options(any(org.springframework.ai.chat.prompt.ChatOptions.Builder.class));
+        assertThat(promptCaptor.getValue())
+                .contains("Detect the language of the source text as \"detectedLanguage\"")
+                .contains("Translate the language name in \"detectedLanguage\" into French")
+                .contains("\"Allemand\"")
+                .contains("The translated text MUST be in \"translatedText\"")
+                .doesNotContain("Return only the translated text")
+                .endsWith("# Titel\n\nText\n");
+    }
+
+    @Test
+    void translatePageWithLanguage_notJson_translatesAgainWithTodaysPrompt() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("Titre sans JSON", "# Titre");
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageWithLanguage("# Titel", TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre", null));
+        verify(requestSpec, times(2)).user(promptCaptor.capture());
+        assertThat(promptCaptor.getAllValues().get(1))
+                .contains("Return only the translated text")
+                .doesNotContain("detectedLanguage");
+    }
+
+    @Test
+    void translatePageWithLanguage_cutOffAnswer_translatesAgainWithTodaysPrompt() {
+        ChatClient.CallResponseSpec cutOff = mock(ChatClient.CallResponseSpec.class);
+        when(cutOff.content()).thenThrow(new zas.admin.zia.translation.service.IncompleteGenerationException("length"));
+        ChatClient.CallResponseSpec complete = mock(ChatClient.CallResponseSpec.class);
+        when(complete.content()).thenReturn("# Titre");
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenReturn(cutOff, complete);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThat(service.translatePageWithLanguage("# Titel", TargetLanguage.FR)).isEqualTo(new PageTranslation("# Titre", null));
+    }
+
+    @Test
+    void translatePageWithLanguage_modelCallFails_isNotRetried() {
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenThrow(new IllegalStateException("connection refused"));
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThatThrownBy(() -> service.translatePageWithLanguage("Text", TargetLanguage.FR))
+                .isInstanceOf(IllegalStateException.class);
+        verify(requestSpec, times(1)).call();
+    }
+
+    @Test
+    void translatePageWithLanguage_toolEnabled_offersAcronymToolBeforeTheText() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec(JSON_ANSWER);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+
+        withTool().translatePageWithLanguage("Die AHV", TargetLanguage.FR);
+
+        verify(requestSpec).user(promptCaptor.capture());
+        verify(requestSpec).tools(acronymLookupTool);
+        String prompt = promptCaptor.getValue();
+        assertThat(prompt.indexOf("lookup_acronyms"))
+                .isGreaterThan(prompt.indexOf("Do NOT include extra fields"))
+                .isLessThan(prompt.indexOf("Text to translate into French"));
+    }
+
+    @Test
+    void translatePageSingleStrategyWithLanguage_visionJson_andMarkdownFallback() {
+        stubImagePreprocessor();
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("{oops", "# Titre");
+        when(visionClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageSingleStrategyWithLanguage(PAGE, TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre", null));
+        verify(requestSpec, times(2)).messages(messageCaptor.capture());
+        assertThat(messageCaptor.getAllValues().get(0).getText()).contains("detectedLanguage").contains("Extract all the text");
+        assertThat(messageCaptor.getAllValues().get(1).getText())
+                .contains("Return only the translated text in Markdown format")
+                .doesNotContain("detectedLanguage");
+        verify(imagePreprocessor, times(1)).toMedia(any(BufferedImage.class));
+    }
+
+    @Test
+    void translatePageSingleStrategyWithLanguage_unusableJson_normalizesNoTextFallback() {
+        stubImagePreprocessor();
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("{oops", " \nNO_TEXT_FOUND\t");
+        when(visionClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThat(service.translatePageSingleStrategyWithLanguage(PAGE, TargetLanguage.FR))
+                .isEqualTo(new PageTranslation("", null));
+        verify(requestSpec, times(2)).call();
+    }
+
+    @Test
+    void parsePageTranslation_fencedJson_blankLanguage_missingText() {
+        assertThat(TextTranslationService.parsePageTranslation(
+                "```json\n{\"translatedText\": \"Bonjour\", \"detectedLanguage\": \" \", \"targetLanguage\": \"French\"}\n```"))
+                .isEqualTo(new PageTranslation("Bonjour", null));
+        assertThatThrownBy(() -> TextTranslationService.parsePageTranslation("{\"detectedLanguage\": \"Allemand\"}"))
+                .isInstanceOf(TextTranslationService.UnusableAnswerException.class);
+        assertThatThrownBy(() -> TextTranslationService.parsePageTranslation("{\"translatedText\": "))
+                .isInstanceOf(TextTranslationService.UnusableAnswerException.class);
     }
 
     private TextTranslationService withTool() {
