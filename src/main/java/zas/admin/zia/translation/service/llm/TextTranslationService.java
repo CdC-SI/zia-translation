@@ -182,6 +182,10 @@ public class TextTranslationService {
     public String translatePageSingleStrategy(BufferedImage pageImage, TargetLanguage targetLanguage, boolean renderAsMarkdown) {
         String promptTemplate = renderAsMarkdown ? SINGLE_STRATEGY_PROMPT_TEMPLATE : SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE;
         Media media = imagePreprocessor.toMedia(pageImage);
+        return translateVisionPage(promptTemplate, targetLanguage, media);
+    }
+
+    private String translateVisionPage(String promptTemplate, TargetLanguage targetLanguage, Media media) {
         String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
         String stripped = result == null ? "" : result.strip();
@@ -203,11 +207,7 @@ public class TextTranslationService {
     public PageTranslation translatePageSingleStrategyWithLanguage(BufferedImage pageImage, TargetLanguage targetLanguage) {
         Media media = imagePreprocessor.toMedia(pageImage);
         return withLanguage(visionClient, SINGLE_STRATEGY_WITH_LANGUAGE_PROMPT_TEMPLATE, targetLanguage, "", media,
-                () -> {
-                    String result = call(visionClient, buildPrompt(SINGLE_STRATEGY_PROMPT_TEMPLATE, targetLanguage, ""),
-                            media, acronymToolLanguage(targetLanguage));
-                    return result != null ? result : "";
-                });
+                () -> translateVisionPage(SINGLE_STRATEGY_PROMPT_TEMPLATE, targetLanguage, media));
     }
 
     /**

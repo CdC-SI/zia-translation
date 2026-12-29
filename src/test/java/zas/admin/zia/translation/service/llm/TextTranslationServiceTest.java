@@ -824,6 +824,18 @@ class TextTranslationServiceTest {
     }
 
     @Test
+    void translatePageSingleStrategyWithLanguage_unusableJson_normalizesNoTextFallback() {
+        stubImagePreprocessor();
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("{oops", " \nNO_TEXT_FOUND\t");
+        when(visionClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThat(service.translatePageSingleStrategyWithLanguage(PAGE, TargetLanguage.FR))
+                .isEqualTo(new PageTranslation("", null));
+        verify(requestSpec, times(2)).call();
+    }
+
+    @Test
     void parsePageTranslation_fencedJson_blankLanguage_missingText() {
         assertThat(TextTranslationService.parsePageTranslation(
                 "```json\n{\"translatedText\": \"Bonjour\", \"detectedLanguage\": \" \", \"targetLanguage\": \"French\"}\n```"))
