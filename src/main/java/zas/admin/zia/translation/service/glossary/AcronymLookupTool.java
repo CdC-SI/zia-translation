@@ -4,6 +4,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Stream;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,7 +63,8 @@ public class AcronymLookupTool {
         Only call it if the source text is in German, French, Italian or English.""")
     public List<AcronymLookupResult> lookupAcronyms(
             @ToolParam(description = "One item per acronym, copied letter by letter as written in the source text. "
-                + "Split combined forms such as A/B into separate items.")
+                + "Keep forms containing a slash whole, with any prefix (AHV/IV, WL VA/IK): the tool splits them itself "
+                + "when needed.")
             List<String> acronyms,
             @ToolParam(description = "Language of the sentences around the acronyms (not of the acronyms themselves): "
                 + "DE (German), FR (French), IT (Italian), EN (English)")
@@ -82,12 +84,12 @@ public class AcronymLookupTool {
             log.info("lookup_acronyms called with a source language the glossary does not cover: "
                     + "telling the model to translate without it");
             log.debug("lookup_acronyms unsupported source language '{}'", sourceLanguage);
-            return splitAcronyms(acronyms).stream()
+            return splitAcronyms(acronyms, null).stream()
                     .map(acronym -> new AcronymLookupResult(acronym, false, List.of(), UNSUPPORTED_SOURCE_LANGUAGE))
                     .toList();
         }
         String source = language.get().code();
-        List<AcronymLookupResult> results = splitAcronyms(acronyms).stream()
+        List<AcronymLookupResult> results = splitAcronyms(acronyms, source).stream()
                 .map(acronym -> lookup(acronym, source, targetLanguage))
                 .toList();
 
@@ -104,11 +106,16 @@ public class AcronymLookupTool {
         return results;
     }
 
-    /** The items to look up: "AHV/IV" becomes "AHV" and "IV"; blank and repeated items are dropped. */
-    static List<String> splitAcronyms(List<String> acronyms) {
+    /**
+     * The items to look up: a form the glossary knows whole ("WL VA/IK") is kept, any other slash form is split
+     * ("AHV/IV" becomes "AHV" and "IV"); blank and repeated items are dropped.
+     */
+    private List<String> splitAcronyms(List<String> acronyms, String sourceLanguage) {
         return (acronyms == null ? List.<String>of() : acronyms).stream()
                 .filter(Objects::nonNull)
-                .flatMap(acronym -> Arrays.stream(acronym.split("/")))
+                .flatMap(acronym -> glossary.conceptsWithAcronym(acronym, sourceLanguage).isEmpty()
+                        ? Arrays.stream(acronym.split("/"))
+                        : Stream.of(acronym))
                 .map(String::strip)
                 .filter(acronym -> !acronym.isEmpty())
                 .distinct()

@@ -96,6 +96,24 @@
         "fr": {"acronym": "AF", "full_name": "Services spécialisés économie extérieure", "definition": null,
                "detect": ["AF"], "detect_full_names": ["Services spécialisés économie extérieure"]}
       }
+    },
+    {
+      "concept_id": "test:wl-va-ik",
+      "languages": {
+        "de": {"acronym": "WL VA/IK", "full_name": null, "definition": null,
+               "detect": ["WL VA/IK"], "detect_full_names": []},
+        "fr": {"acronym": "D CA/CI", "full_name": null, "definition": null,
+               "detect": ["D CA/CI"], "detect_full_names": []}
+      }
+    },
+    {
+      "concept_id": "test:ik",
+      "languages": {
+        "de": {"acronym": "IK", "full_name": "individuelles Konto", "definition": null,
+               "detect": ["IK"], "detect_full_names": ["individuelles Konto"]},
+        "fr": {"acronym": "CI", "full_name": "compte individuel", "definition": null,
+               "detect": ["CI"], "detect_full_names": ["compte individuel"]}
+      }
     }
   ]
 }

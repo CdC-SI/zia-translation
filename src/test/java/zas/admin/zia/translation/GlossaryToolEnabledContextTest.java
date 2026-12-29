@@ -30,7 +30,7 @@ class GlossaryToolEnabledContextTest {
 
     @Test
     void contextLoads_withTheGlossaryTool() {
-        assertThat(glossary.size()).isEqualTo(10);
+        assertThat(glossary.size()).isEqualTo(12);
         assertThat(acronymLookupTool).isNotNull();
     }
 }
