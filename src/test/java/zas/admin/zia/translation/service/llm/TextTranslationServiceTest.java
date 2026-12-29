@@ -553,6 +553,128 @@ class TextTranslationServiceTest {
         return new ToolCallLimitReachedException("cap reached");
     }
 
+    // --- translation with source language (/pdf and /md jobs) ---
+
+    private static final String JSON_ANSWER =
+            "{\"translatedText\": \"# Titre\\n\\nTexte\", \"detectedLanguage\": \"Allemand\", \"targetLanguage\": \"French\"}";
+
+    private static ChatClient.ChatClientRequestSpec selfReturningCallSpec(String first, String second) {
+        ChatClient.CallResponseSpec callResponseSpec = mock(ChatClient.CallResponseSpec.class);
+        when(callResponseSpec.content()).thenReturn(first, second);
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenReturn(callResponseSpec);
+        return requestSpec;
+    }
+
+    @Test
+    void translatePageWithLanguage_parsesTheJsonAnswer_askedInThePromptByDefault() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec(JSON_ANSWER);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageWithLanguage("# Titel\n\nText", TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre\n\nTexte", "Allemand"));
+        verify(requestSpec).user(promptCaptor.capture());
+        verify(requestSpec, never()).options(any(org.springframework.ai.chat.prompt.ChatOptions.Builder.class));
+        assertThat(promptCaptor.getValue())
+                .contains("Detect the language of the source text as \"detectedLanguage\"")
+                .contains("Translate the language name in \"detectedLanguage\" into French")
+                .contains("\"Allemand\"")
+                .contains("The translated text MUST be in \"translatedText\"")
+                .doesNotContain("Return only the translated text")
+                .endsWith("# Titel\n\nText\n");
+    }
+
+    @Test
+    void translatePageWithLanguage_notJson_translatesAgainWithTodaysPrompt() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("Titre sans JSON", "# Titre");
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageWithLanguage("# Titel", TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre", null));
+        verify(requestSpec, times(2)).user(promptCaptor.capture());
+        assertThat(promptCaptor.getAllValues().get(1))
+                .contains("Return only the translated text")
+                .doesNotContain("detectedLanguage");
+    }
+
+    @Test
+    void translatePageWithLanguage_cutOffAnswer_translatesAgainWithTodaysPrompt() {
+        ChatClient.CallResponseSpec cutOff = mock(ChatClient.CallResponseSpec.class);
+        when(cutOff.content()).thenThrow(new zas.admin.zia.translation.service.IncompleteGenerationException("length"));
+        ChatClient.CallResponseSpec complete = mock(ChatClient.CallResponseSpec.class);
+        when(complete.content()).thenReturn("# Titre");
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenReturn(cutOff, complete);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThat(service.translatePageWithLanguage("# Titel", TargetLanguage.FR)).isEqualTo(new PageTranslation("# Titre", null));
+    }
+
+    @Test
+    void translatePageWithLanguage_modelCallFails_isNotRetried() {
+        ChatClient.ChatClientRequestSpec requestSpec = mock(ChatClient.ChatClientRequestSpec.class, RETURNS_SELF);
+        when(requestSpec.call()).thenThrow(new IllegalStateException("connection refused"));
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        assertThatThrownBy(() -> service.translatePageWithLanguage("Text", TargetLanguage.FR))
+                .isInstanceOf(IllegalStateException.class);
+        verify(requestSpec, times(1)).call();
+    }
+
+    @Test
+    void translatePageWithLanguage_toolEnabled_offersAcronymToolBeforeTheText() {
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec(JSON_ANSWER);
+        when(llmClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<String> promptCaptor = ArgumentCaptor.forClass(String.class);
+
+        withTool().translatePageWithLanguage("Die AHV", TargetLanguage.FR);
+
+        verify(requestSpec).user(promptCaptor.capture());
+        verify(requestSpec).tools(acronymLookupTool);
+        String prompt = promptCaptor.getValue();
+        assertThat(prompt.indexOf("lookup_acronyms"))
+                .isGreaterThan(prompt.indexOf("Do NOT include extra fields"))
+                .isLessThan(prompt.indexOf("Text to translate into French"));
+    }
+
+    @Test
+    void translatePageSingleStrategyWithLanguage_visionJson_andMarkdownFallback() {
+        stubImagePreprocessor();
+        ChatClient.ChatClientRequestSpec requestSpec = selfReturningCallSpec("{oops", "# Titre");
+        when(visionClient.prompt()).thenReturn(requestSpec);
+        ArgumentCaptor<Message> messageCaptor = ArgumentCaptor.forClass(Message.class);
+        TextTranslationService service = new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.empty());
+
+        PageTranslation result = service.translatePageSingleStrategyWithLanguage(PAGE, TargetLanguage.FR);
+
+        assertThat(result).isEqualTo(new PageTranslation("# Titre", null));
+        verify(requestSpec, times(2)).messages(messageCaptor.capture());
+        assertThat(messageCaptor.getAllValues().get(0).getText()).contains("detectedLanguage").contains("Extract all the text");
+        assertThat(messageCaptor.getAllValues().get(1).getText())
+                .contains("Return only the translated text in Markdown format")
+                .doesNotContain("detectedLanguage");
+        verify(imagePreprocessor, times(1)).toMedia(any(BufferedImage.class));
+    }
+
+    @Test
+    void parsePageTranslation_fencedJson_blankLanguage_missingText() {
+        assertThat(TextTranslationService.parsePageTranslation(
+                "```json\n{\"translatedText\": \"Bonjour\", \"detectedLanguage\": \" \", \"targetLanguage\": \"French\"}\n```"))
+                .isEqualTo(new PageTranslation("Bonjour", null));
+        assertThatThrownBy(() -> TextTranslationService.parsePageTranslation("{\"detectedLanguage\": \"Allemand\"}"))
+                .isInstanceOf(TextTranslationService.UnusableAnswerException.class);
+        assertThatThrownBy(() -> TextTranslationService.parsePageTranslation("{\"translatedText\": "))
+                .isInstanceOf(TextTranslationService.UnusableAnswerException.class);
+    }
+
     private TextTranslationService withTool() {
         return new TextTranslationService(llmClient, visionClient, imagePreprocessor, Optional.of(acronymLookupTool));
     }

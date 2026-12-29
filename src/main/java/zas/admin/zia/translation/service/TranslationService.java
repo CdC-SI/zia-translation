@@ -41,12 +41,14 @@ import zas.admin.zia.translation.service.job.TranslationJob;
 import zas.admin.zia.translation.service.job.TranslationJobStore;
 import zas.admin.zia.translation.service.language.TargetLanguage;
 import zas.admin.zia.translation.service.language.TargetLanguageResolver;
+import zas.admin.zia.translation.service.llm.PageTranslation;
 import zas.admin.zia.translation.service.llm.TextTranslationService;
 import zas.admin.zia.translation.service.ocr.OcrExtractionService;
 import zas.admin.zia.translation.service.parser.DocumentPages;
 import zas.admin.zia.translation.service.parser.DocumentParser;
 import zas.admin.zia.translation.service.parser.DocumentParserResolver;
 import zas.admin.zia.translation.service.parser.PageLayout;
+import zas.admin.zia.translation.service.pdf.PdfFooterTexts;
 import zas.admin.zia.translation.service.pdf.PdfGenerationService;
 import zas.admin.zia.translation.service.storage.MarkdownStorageService;
 import zas.admin.zia.translation.service.storage.PdfStorageService;
@@ -58,6 +60,7 @@ public class TranslationService {
     private static final String PDF_TRANSLATION_FAILED_MESSAGE = "PDF translation failed.";
     private static final String MARKDOWN_TRANSLATION_FAILED_MESSAGE = "Markdown translation failed.";
     private static final String MARKDOWN_PAGE_SEPARATOR = "\n\n<div style=\"page-break-after: always;\"></div>\n\n";
+    private static final String MARKDOWN_FOOTER_TEMPLATE = "\n\n<div class=\"zia-translation-footer\">%s</div>\n";
     private static final MediaType MARKDOWN_MEDIA_TYPE = new MediaType("text", "markdown");
 
     private final DocumentParserResolver parserResolver;
@@ -76,7 +79,14 @@ public class TranslationService {
     private final int maxTextLength;
     private final int pagesInFlight;
     private final VisionImagePreprocessor imagePreprocessor;
+    private final PdfFooterTexts footerTexts;
+    private final boolean sourceLanguageEnabled;
 
+    /**
+     * @param sourceLanguageEnabled {@code /pdf} and {@code /md} jobs ask the model for the source language and name it
+     *                              in the PDF footer and in a footer {@code <div>} at the end of the Markdown; {@code false}:
+     *                              prompts, PDF and Markdown as before
+     */
     TranslationService(
             List<DocumentParser> parsers,
             OcrExtractionService ocrService,
@@ -92,7 +102,9 @@ public class TranslationService {
             @Value("${zia.translation.strategy}") String strategy,
             @Value("${zia.translation.pdf.max-file-size}") String maxFileSize,
             @Value("${zia.translation.text.max-length}") int maxTextLength,
-            @Value("${zia.translation.pages-in-flight:4}") int pagesInFlight) {
+            @Value("${zia.translation.pages-in-flight:4}") int pagesInFlight,
+            PdfFooterTexts footerTexts,
+            @Value("${zia.translation.source-language.enabled:false}") boolean sourceLanguageEnabled) {
         if (pagesInFlight < 1) {
             throw new IllegalArgumentException("zia.translation.pages-in-flight must be >= 1");
         }
@@ -114,6 +126,8 @@ public class TranslationService {
         this.maxFileSizeBytes = parseSize(maxFileSize);
         this.maxTextLength = maxTextLength;
         this.pagesInFlight = pagesInFlight;
+        this.footerTexts = footerTexts;
+        this.sourceLanguageEnabled = sourceLanguageEnabled;
     }
 
     public TranslationJobResponse submitPdfTranslation(MultipartFile file, String targetLanguage, TranslationStrategy strategy) throws IOException {
@@ -265,8 +279,11 @@ public class TranslationService {
         translationJobStore.markProcessing(jobId);
         try (DocumentPages pages = parser.open(bytes)) {
             List<PageLayout> pageLayouts = layouts(pages);
-            List<String> translatedPages = translatePages(pages, targetLanguage, true, strategy);
-            byte[] generatedPdf = pdfGenerationService.generatePdf(translatedPages, pageLayouts, targetLanguage);
+            List<PageTranslation> translatedPages = translatePages(pages, targetLanguage, true, strategy, sourceLanguageEnabled);
+            byte[] generatedPdf = sourceLanguageEnabled
+                    ? pdfGenerationService.generatePdf(texts(translatedPages), pageLayouts, targetLanguage,
+                    sourceLanguage(translatedPages))
+                    : pdfGenerationService.generatePdf(texts(translatedPages), pageLayouts, targetLanguage);
             pdfStorageService.store(jobId, generatedPdf);
             translationJobStore.markCompleted(jobId);
         } catch (Exception exception) {
@@ -283,8 +300,13 @@ public class TranslationService {
     private void processMarkdownJob(String jobId, DocumentParser parser, byte[] bytes, TargetLanguage targetLanguage, TranslationStrategy strategy) {
         translationJobStore.markProcessing(jobId);
         try (DocumentPages pages = parser.open(bytes)) {
-            List<String> translatedPages = translatePages(pages, targetLanguage, true, strategy);
-            String mergedMarkdown = mergeMarkdownPages(translatedPages);
+            List<PageTranslation> translatedPages = translatePages(pages, targetLanguage, true, strategy, sourceLanguageEnabled);
+            String mergedMarkdown = mergeMarkdownPages(texts(translatedPages));
+            if (sourceLanguageEnabled) {
+                mergedMarkdown += footerTexts.withSource(targetLanguage, sourceLanguage(translatedPages))
+                        .map(MARKDOWN_FOOTER_TEMPLATE::formatted)
+                        .orElse("");
+            }
             markdownStorageService.store(jobId, mergedMarkdown.getBytes(StandardCharsets.UTF_8));
             translationJobStore.markCompleted(jobId);
         } catch (Exception exception) {
@@ -302,6 +324,23 @@ public class TranslationService {
         return String.join(MARKDOWN_PAGE_SEPARATOR, pages);
     }
 
+    /** As in copilot-backend, the document's language is page 1's; the next pages count only if page 1 has none. */
+    static String sourceLanguage(List<PageTranslation> pages) {
+        return pages.stream()
+                .map(PageTranslation::detectedLanguage)
+                .filter(language -> language != null && !language.isBlank())
+                .findFirst()
+                .orElse(null);
+    }
+
+    private static List<String> texts(List<PageTranslation> pages) {
+        return pages.stream().map(PageTranslation::translatedText).toList();
+    }
+
+    private List<String> translatePages(DocumentPages pages, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
+        return texts(translatePages(pages, targetLanguage, renderAsMarkdown, strategy, false));
+    }
+
     /**
      * Translates up to {@code pagesInFlight} pages at the same time, on virtual threads (never on the job pool: a job
      * waiting for page tasks queued behind other jobs would deadlock). Each page is rendered just before its model
@@ -311,9 +350,10 @@ public class TranslationService {
      * The first failing page fails the whole document: no page is started after it, the running ones are
      * interrupted, and the method returns only once they have all stopped (no model call outlives the job).
      */
-    private List<String> translatePages(DocumentPages pages, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
+    private List<PageTranslation> translatePages(DocumentPages pages, TargetLanguage targetLanguage, boolean renderAsMarkdown,
+                                                 TranslationStrategy strategy, boolean withLanguage) {
         int pageCount = pages.pageCount();
-        String[] translated = new String[pageCount];
+        PageTranslation[] translated = new PageTranslation[pageCount];
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Semaphore slots = new Semaphore(pagesInFlight);
         List<Future<?>> tasks = new CopyOnWriteArrayList<>();
@@ -324,7 +364,8 @@ public class TranslationService {
                 tasks.add(pageExecutor.submit(() -> {
                     try {
                         if (failure.get() == null) {
-                            translated[page] = translatePage(renderPage(pages, page), targetLanguage, renderAsMarkdown, strategy);
+                            translated[page] = translatePage(renderPage(pages, page), targetLanguage, renderAsMarkdown, strategy,
+                                    withLanguage);
                         }
                     } catch (Throwable pageFailure) {
                         if (failure.compareAndSet(null, pageFailure)) {
@@ -349,13 +390,19 @@ public class TranslationService {
         return new ArrayList<>(Arrays.asList(translated));
     }
 
-    private String translatePage(BufferedImage page, TargetLanguage targetLanguage, boolean renderAsMarkdown, TranslationStrategy strategy) {
+    /** @param withLanguage the model also gives the source language (Markdown pages only) */
+    private PageTranslation translatePage(BufferedImage page, TargetLanguage targetLanguage, boolean renderAsMarkdown,
+                                          TranslationStrategy strategy, boolean withLanguage) {
         try {
             if (strategy == TranslationStrategy.SINGLE) {
-                return textTranslationService.translatePageSingleStrategy(page, targetLanguage, renderAsMarkdown);
+                return withLanguage
+                        ? textTranslationService.translatePageSingleStrategyWithLanguage(page, targetLanguage)
+                        : new PageTranslation(textTranslationService.translatePageSingleStrategy(page, targetLanguage, renderAsMarkdown), null);
             }
             String extracted = ocrService.extractText(page);
-            return textTranslationService.translatePage(extracted, targetLanguage, renderAsMarkdown);
+            return withLanguage
+                    ? textTranslationService.translatePageWithLanguage(extracted, targetLanguage)
+                    : new PageTranslation(textTranslationService.translatePage(extracted, targetLanguage, renderAsMarkdown), null);
         } catch (TranslationProcessingException ex) {
             throw ex;
         } catch (RuntimeException ex) {
