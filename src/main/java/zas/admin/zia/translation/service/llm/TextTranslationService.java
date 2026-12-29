@@ -28,6 +28,11 @@ import java.util.function.Supplier;
 @Service
 public class TextTranslationService {
 
+    // Seen in production: an image with no readable text made the model describe the image instead of
+    // transcribing it, or ramble until it hit its token cap. Asking it to return nothing was tried first,
+    // but models rarely emit a truly empty answer; a concrete marker to output instead is followed reliably.
+    private static final String NO_TEXT_MARKER = "NO_TEXT_FOUND";
+
     private static final String LANGUAGE_INSTRUCTION =
             """
             The target language is %1$s.
@@ -64,6 +69,7 @@ public class TextTranslationService {
             %3$s\
             Preserve the document structure using Markdown: headings (#, ##), tables (| col |), bullet lists (- item).
             Return only the translated text in Markdown format, without any commentary or additional explanation.
+            Do not describe the image or invent text. If the image has no readable text, output exactly this and nothing else: NO_TEXT_FOUND
             """;
 
     private static final String SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE =
@@ -71,6 +77,7 @@ public class TextTranslationService {
             Extract all the text from this image and translate it into %1$s.
             %3$s\
             Return only the translated text, without any commentary, formatting, or additional explanation.
+            Do not describe the image or invent text. If the image has no readable text, output exactly this and nothing else: NO_TEXT_FOUND
             """;
 
     // Source language and JSON output, copied from copilot-backend's vision translation
@@ -175,9 +182,14 @@ public class TextTranslationService {
     public String translatePageSingleStrategy(BufferedImage pageImage, TargetLanguage targetLanguage, boolean renderAsMarkdown) {
         String promptTemplate = renderAsMarkdown ? SINGLE_STRATEGY_PROMPT_TEMPLATE : SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE;
         Media media = imagePreprocessor.toMedia(pageImage);
+        return translateVisionPage(promptTemplate, targetLanguage, media);
+    }
+
+    private String translateVisionPage(String promptTemplate, TargetLanguage targetLanguage, Media media) {
         String result = call(visionClient, buildPrompt(promptTemplate, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
-        return result != null ? result : "";
+        String stripped = result == null ? "" : result.strip();
+        return stripped.isEmpty() || stripped.equalsIgnoreCase(NO_TEXT_MARKER) ? "" : result;
     }
 
     /**
@@ -195,11 +207,7 @@ public class TextTranslationService {
     public PageTranslation translatePageSingleStrategyWithLanguage(BufferedImage pageImage, TargetLanguage targetLanguage) {
         Media media = imagePreprocessor.toMedia(pageImage);
         return withLanguage(visionClient, SINGLE_STRATEGY_WITH_LANGUAGE_PROMPT_TEMPLATE, targetLanguage, "", media,
-                () -> {
-                    String result = call(visionClient, buildPrompt(SINGLE_STRATEGY_PROMPT_TEMPLATE, targetLanguage, ""),
-                            media, acronymToolLanguage(targetLanguage));
-                    return result != null ? result : "";
-                });
+                () -> translateVisionPage(SINGLE_STRATEGY_PROMPT_TEMPLATE, targetLanguage, media));
     }
 
     /**
@@ -284,12 +292,14 @@ public class TextTranslationService {
     }
 
     /**
-     * Streams the translation of a single image page (single strategy) token-by-token.
+     * Streams the translation of a single image page (single strategy) token-by-token. The {@link #NO_TEXT_MARKER}
+     * is filtered out via {@link #suppressNoTextMarker} so blank pages never show it to the user mid-stream.
      */
     public Flux<String> translatePageSingleStrategyStream(BufferedImage pageImage, TargetLanguage targetLanguage) {
         Media media = imagePreprocessor.toMedia(pageImage);
-        return stream(visionClient, buildPrompt(SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE, targetLanguage, ""), media,
+        Flux<String> tokens = stream(visionClient, buildPrompt(SINGLE_STRATEGY_PLAIN_PROMPT_TEMPLATE, targetLanguage, ""), media,
                 acronymToolLanguage(targetLanguage));
+        return suppressNoTextMarker(tokens);
     }
 
     /**
@@ -325,6 +335,39 @@ public class TextTranslationService {
                     logToolLimitFallback(exception);
                     return request(client, prompt, media).stream().content();
                 });
+    }
+
+    /**
+     * Holds tokens only while they could still form the {@link #NO_TEXT_MARKER} sentinel with optional
+     * surrounding whitespace. As soon as the buffer diverges, it is flushed as-is and later tokens are
+     * forwarded unchanged. Blank responses and padded markers emit nothing.
+     */
+    static Flux<String> suppressNoTextMarker(Flux<String> source) {
+        return Flux.defer(() -> {
+            StringBuilder buffer = new StringBuilder();
+            boolean[] passthrough = {false};
+            return source.<String>handle((token, sink) -> {
+                if (passthrough[0]) {
+                    sink.next(token);
+                    return;
+                }
+                buffer.append(token);
+                String buffered = buffer.toString();
+                String candidate = buffered.stripLeading();
+                boolean couldBeMarker = NO_TEXT_MARKER.regionMatches(true, 0, candidate, 0, candidate.length())
+                        || candidate.stripTrailing().equalsIgnoreCase(NO_TEXT_MARKER);
+                if (!couldBeMarker) {
+                    passthrough[0] = true;
+                    sink.next(buffered);
+                }
+            }).concatWith(Flux.defer(() -> {
+                String buffered = buffer.toString();
+                if (!passthrough[0] && !buffered.isBlank() && !buffered.strip().equalsIgnoreCase(NO_TEXT_MARKER)) {
+                    return Flux.just(buffered);
+                }
+                return Flux.empty();
+            }));
+        });
     }
 
     private static ChatClient.ChatClientRequestSpec request(ChatClient client, String prompt, Media media) {

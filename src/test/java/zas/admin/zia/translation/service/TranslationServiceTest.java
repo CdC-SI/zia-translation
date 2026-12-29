@@ -3,6 +3,8 @@ package zas.admin.zia.translation.service;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.mock.web.MockMultipartFile;
@@ -46,6 +48,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -415,6 +418,25 @@ class TranslationServiceTest {
     }
 
     @Test
+    void translateToTextStream_dualStrategy_skipsBlankOcrAndContinues() throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2);
+        when(pdfParser.open(any())).thenReturn(pages);
+        when(ocrService.extractText(pages.image(0))).thenReturn(" \n\t");
+        when(ocrService.extractText(pages.image(1))).thenReturn("text");
+        when(textTranslationService.translatePageStream("text", TargetLanguage.FR)).thenReturn(Flux.just("Texte"));
+
+        StepVerifier.create(dualService.translateToTextStream(
+                        new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null))
+                .expectNext(new TranslationStreamEvent.PageComplete(1, ""),
+                        new TranslationStreamEvent.Token(2, "Texte"),
+                        new TranslationStreamEvent.PageComplete(2, "Texte"))
+                .verifyComplete();
+
+        verify(textTranslationService).translatePageStream("text", TargetLanguage.FR);
+        verifyNoMoreInteractions(textTranslationService);
+    }
+
+    @Test
     void translateToTextStream_invalidDocument_rejectedBeforeReturningPublisher() throws IOException {
         MockMultipartFile file = new MockMultipartFile("file", "test.png", "image/png", imageBytes("png"));
         org.mockito.Mockito.doThrow(new InvalidDocumentException("unsupported image"))
@@ -764,6 +786,40 @@ class TranslationServiceTest {
         verify(pdfGenerationService).generatePdf(eq(List.of("# Un", "# Deux")), any(), eq(TargetLanguage.FR), eq("Allemand"));
         verify(textTranslationService, never()).translatePage(any(), any(), org.mockito.ArgumentMatchers.anyBoolean());
         verify(translationJobStore).markCompleted("job-src");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void submitPdfTranslation_dualStrategy_keepsBlankOcrPage(boolean sourceLanguageEnabled) throws IOException {
+        TestDocumentPages pages = TestDocumentPages.of(2);
+        when(translationJobStore.createPendingJob(JobOutputFormat.PDF)).thenReturn(
+                new TranslationJob("job-blank", JobStatus.PENDING, Instant.now(), null, null, JobOutputFormat.PDF));
+        when(pdfParser.open(any())).thenReturn(pages);
+        when(ocrService.extractText(pages.image(0))).thenReturn(" \n\t");
+        when(ocrService.extractText(pages.image(1))).thenReturn("text");
+        if (sourceLanguageEnabled) {
+            when(textTranslationService.translatePageWithLanguage("text", TargetLanguage.FR))
+                    .thenReturn(new PageTranslation("# Texte", "Allemand"));
+            when(pdfGenerationService.generatePdf(any(), any(), any(), any())).thenReturn(new byte[]{1});
+        } else {
+            when(textTranslationService.translatePage("text", TargetLanguage.FR, true)).thenReturn("# Texte");
+            when(pdfGenerationService.generatePdf(any(), any(), any())).thenReturn(new byte[]{1});
+        }
+
+        TranslationService service = sourceLanguageEnabled ? sourceLanguageService("dual") : dualService;
+        service.submitPdfTranslation(
+                new MockMultipartFile("file", "test.pdf", "application/pdf", PDF_BYTES), "fr", null);
+
+        List<String> translatedPages = List.of("", "# Texte");
+        if (sourceLanguageEnabled) {
+            verify(pdfGenerationService).generatePdf(eq(translatedPages), any(), eq(TargetLanguage.FR), eq("Allemand"));
+            verify(textTranslationService).translatePageWithLanguage("text", TargetLanguage.FR);
+        } else {
+            verify(pdfGenerationService).generatePdf(eq(translatedPages), any(), eq(TargetLanguage.FR));
+            verify(textTranslationService).translatePage("text", TargetLanguage.FR, true);
+        }
+        verifyNoMoreInteractions(textTranslationService);
+        verify(translationJobStore).markCompleted("job-blank");
     }
 
     @Test

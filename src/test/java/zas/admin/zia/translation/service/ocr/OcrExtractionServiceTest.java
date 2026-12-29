@@ -55,6 +55,30 @@ class OcrExtractionServiceTest {
     }
 
     @Test
+    void extractText_blankResponseContent_returnsEmptyString() {
+        stubPreprocessor();
+        stubVisionClient(" \n\t");
+
+        assertThat(service.extractText(PAGE)).isEmpty();
+    }
+
+    @Test
+    void extractText_noTextMarker_returnsEmptyString() {
+        stubPreprocessor();
+        stubVisionClient("NO_TEXT_FOUND");
+
+        assertThat(service.extractText(PAGE)).isEmpty();
+    }
+
+    @Test
+    void extractText_noTextMarkerWithWhitespaceAndDifferentCase_returnsEmptyString() {
+        stubPreprocessor();
+        stubVisionClient(" no_text_found \n");
+
+        assertThat(service.extractText(PAGE)).isEmpty();
+    }
+
+    @Test
     void extractText_sendsThePreprocessedPage() {
         stubVisionClient("Extracted text from page");
         Media jpegMedia = new Media(MimeTypeUtils.IMAGE_JPEG, new ByteArrayResource(new byte[]{9, 9, 9}));
