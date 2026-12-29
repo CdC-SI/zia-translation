@@ -289,38 +289,42 @@ class TranslationServiceTest {
 
     @Test
     void translatePlainText_validInput_returnsStrippedTranslation() {
-        when(textTranslationService.translateText("Hello", TargetLanguage.FR)).thenReturn("  Bonjour  ");
+        when(textTranslationService.translateText("Hello", TargetLanguage.FR))
+                .thenReturn(new TextTranslationService.Translation("  Bonjour  ", true));
 
-        String result = dualService.translatePlainText("Hello", "fr");
+        TextTranslationService.Translation result = dualService.translatePlainText("Hello", "fr");
 
-        assertThat(result).isEqualTo("Bonjour");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Bonjour", true));
     }
 
     @Test
     void translatePlainText_nullTargetLanguage_fallsBackToDefaultLanguage() {
-        when(textTranslationService.translateText("Hello", TargetLanguage.FR)).thenReturn("Bonjour");
+        when(textTranslationService.translateText("Hello", TargetLanguage.FR))
+                .thenReturn(new TextTranslationService.Translation("Bonjour", true));
 
-        String result = dualService.translatePlainText("Hello", null);
+        TextTranslationService.Translation result = dualService.translatePlainText("Hello", null);
 
-        assertThat(result).isEqualTo("Bonjour");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Bonjour", true));
     }
 
     @Test
     void translatePlainText_unsupportedTargetLanguage_fallsBackToDefaultLanguage() {
-        when(textTranslationService.translateText("Hello", TargetLanguage.FR)).thenReturn("Bonjour");
+        when(textTranslationService.translateText("Hello", TargetLanguage.FR))
+                .thenReturn(new TextTranslationService.Translation("Bonjour", true));
 
-        String result = dualService.translatePlainText("Hello", "klingon");
+        TextTranslationService.Translation result = dualService.translatePlainText("Hello", "klingon");
 
-        assertThat(result).isEqualTo("Bonjour");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Bonjour", true));
     }
 
     @Test
     void translatePlainText_languageName_resolvedToSupportedLanguage() {
-        when(textTranslationService.translateText("Hello", TargetLanguage.DE)).thenReturn("Hallo");
+        when(textTranslationService.translateText("Hello", TargetLanguage.DE))
+                .thenReturn(new TextTranslationService.Translation("Hallo", true));
 
-        String result = dualService.translatePlainText("Hello", "Deutsch");
+        TextTranslationService.Translation result = dualService.translatePlainText("Hello", "Deutsch");
 
-        assertThat(result).isEqualTo("Hallo");
+        assertThat(result).isEqualTo(new TextTranslationService.Translation("Hallo", true));
     }
 
     @Test

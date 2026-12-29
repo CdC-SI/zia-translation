@@ -278,6 +278,16 @@ paths:
     post:
       summary: Synchronously translate a plain text (no file, no job, no streaming)
       operationId: translatePlainText
+      parameters:
+        - name: verbose
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Also return `metadata` (model, prompt, target language). Without it, the response is only
+            `translatedText`. The translation itself is the same either way.
       requestBody:
         required: true
         content:
@@ -651,6 +661,29 @@ components:
         translatedText:
           type: string
           description: The translated plain text
+        metadata:
+          $ref: '#/components/schemas/TranslationMetadata'
+    TranslationMetadata:
+      type: object
+      description: Present only with `verbose=true`.
+      properties:
+        model:
+          type: string
+          description: >-
+            Real name of the served model, read from vLLM `/v1/models` (the entry next to the configured alias,
+            cached 10 minutes); the configured name (`ZIA_LLM_MODEL`) when none is found
+          example: Qwen3.8-Flash-Next-NVFP4
+        promptName:
+          type: string
+          example: TRANSLATE_PLAIN
+        promptVersion:
+          type: string
+          description: First 8 hex characters of the SHA-256 of the prompt's instructions; changes when the prompt is edited
+          example: a1b2c3d4
+        targetLanguage:
+          type: string
+          description: ISO 639-1 code of the target language
+          example: fr
 
     ErrorResponse:
       type: object
