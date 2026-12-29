@@ -207,6 +207,28 @@ class PdfGenerationServiceTest {
         assertThat(text.strip()).isEqualTo("Hallo");
     }
 
+    @Test
+    void generatePdf_withSourceLanguage_namesItOnEveryPage() throws IOException {
+        PdfGenerationService service = new PdfGenerationService("fonts/Arial.ttf", new PdfFooterTexts(
+                FOOTER_FR, FOOTER_DE, FOOTER_IT, FOOTER_EN,
+                "Traduction automatique par IA. Langue source détectée : {source_language}", "", "", ""));
+        String longPage = "mot ".repeat(3000);
+        byte[] pdfBytes = service.generatePdf(List.of(longPage, "Deuxième page"), List.of(), TargetLanguage.FR, "Allemand");
+        try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
+            assertThat(doc.getNumberOfPages()).isGreaterThan(2);
+            PDFTextStripper stripper = new PDFTextStripper();
+            for (int page = 1; page <= doc.getNumberOfPages(); page++) {
+                stripper.setStartPage(page);
+                stripper.setEndPage(page);
+                assertThat(stripper.getText(doc)).as("page %d", page)
+                        .contains("Traduction automatique par IA. Langue source détectée : Allemand")
+                        .doesNotContain(FOOTER_FR);
+            }
+        }
+        assertThat(extractText(service.generatePdf(List.of("Bonjour"), List.of(), TargetLanguage.FR, null)))
+                .contains(FOOTER_FR).doesNotContain("Langue source");
+    }
+
     private static String extractText(byte[] pdfBytes) throws IOException {
         try (PDDocument doc = Loader.loadPDF(pdfBytes)) {
             return new PDFTextStripper().getText(doc);
