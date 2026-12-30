@@ -17,11 +17,13 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 import zas.admin.zia.translation.service.InvalidDocumentException;
 import zas.admin.zia.translation.service.TranslationProcessingException;
+import zas.admin.zia.translation.service.TranslationMetadataService;
 import zas.admin.zia.translation.service.TranslationService;
 import zas.admin.zia.translation.service.TranslationStrategy;
 import zas.admin.zia.translation.service.config.TranslatorAccess;
 import zas.admin.zia.translation.service.dto.*;
 import zas.admin.zia.translation.service.job.JobStatus;
+import zas.admin.zia.translation.service.llm.TextTranslationService;
 
 import java.io.IOException;
 import java.util.Map;
@@ -36,10 +38,13 @@ class TranslationController {
 
     private final TranslationService translationService;
     private final ObjectMapper objectMapper;
+    private final TranslationMetadataService metadataService;
 
-    TranslationController(TranslationService translationService, ObjectMapper objectMapper) {
+    TranslationController(TranslationService translationService, ObjectMapper objectMapper,
+                          TranslationMetadataService metadataService) {
         this.translationService = translationService;
         this.objectMapper = objectMapper;
+        this.metadataService = metadataService;
     }
 
     @PostMapping("/pdf")
@@ -147,16 +152,18 @@ class TranslationController {
     }
 
     @PostMapping(value = "/plain-text", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    ResponseEntity<PlainTextTranslationResponse> translatePlainText(@RequestBody PlainTextTranslationRequest request) {
+    ResponseEntity<PlainTextTranslationResponse> translatePlainText(@RequestBody PlainTextTranslationRequest request,
+                                                                    @RequestParam(defaultValue = "false") boolean verbose) {
         String text = request != null ? request.text() : null;
         String targetLanguage = request != null ? request.targetLanguage() : null;
 
         log.info("Received synchronous plain-text translation request to language '{}' (text length={})",
                 sanitizeForLog(targetLanguage), text != null ? text.length() : 0);
 
-        String translatedText = translationService.translatePlainText(text, targetLanguage);
+        TextTranslationService.Translation translation = translationService.translatePlainText(text, targetLanguage);
 
-        return ResponseEntity.ok(new PlainTextTranslationResponse(translatedText));
+        return ResponseEntity.ok(new PlainTextTranslationResponse(translation.text(),
+                verbose ? metadataService.plainText(targetLanguage, translation.withAcronymTool()) : null));
     }
 
     private static String sanitizeForLog(String value) {

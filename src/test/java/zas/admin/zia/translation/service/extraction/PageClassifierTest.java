@@ -13,9 +13,7 @@ import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ObjectNode;
 import zas.admin.zia.translation.service.image.VisionImagePreprocessor;
 
-import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -73,9 +71,9 @@ class PageClassifierTest {
         answerContent = """
                 {"title": "Rechnung für Hörgeräteversorgung", "recipient": "IV-Stelle Bern", "formId": "300.001",
                  "printedPageNumber": 2, "printedPageCount": 2, "continuesPreviousPage": true,
-                 "documentRole": "MAIN", "documentType": "FORM", "evidence": "Seite 2 von 2", "confidence": 0.9}""";
+                 "documentRole": "MAIN", "documentType": "FORM", "evidence": "Seite 2 von 2", "confidence": "high"}""";
 
-        ClassifiedPage result = classifier("json_schema").classify(new PageImage(2, pngImage()), 8, REQUEST,
+        ClassifiedPage result = classifier("json_schema").classify(new PageImage(2, pageImage()), 8, REQUEST,
                 List.of(new PageClassification(1, DocumentRole.MAIN, DocumentType.FORM, "300.001", null, null)));
 
         assertThat(result.classification()).isEqualTo(new PageClassification(2, DocumentRole.MAIN, DocumentType.FORM,
@@ -89,6 +87,8 @@ class PageClassifierTest {
         assertThat(schema.get("properties").get("documentRole").get("enum").toString())
                 .isEqualTo("[\"MAIN\",\"SUPPORTING\",\"OTHER\"]");
         assertThat(schema.get("properties").get("documentType").get("enum").toString()).contains("POWER_OF_ATTORNEY");
+        assertThat(schema.get("properties").get("confidence").get("enum").toString())
+                .isEqualTo("[\"high\",\"medium\",\"low\"]");
         JsonNode messages = sent.get("messages");
         String text = messages.get(messages.size() - 1).get("content").get(0).get("text").asString();
         assertThat(text)
@@ -103,7 +103,7 @@ class PageClassifierTest {
         status = 500;
         answerContent = "{}";
         PageClassifier classifier = classifier("json_schema");
-        PageImage page = new PageImage(1, pngImage());
+        PageImage page = new PageImage(1, pageImage());
 
         assertThatThrownBy(() -> classifier.classify(page, 1, REQUEST, List.of()))
                 .isInstanceOf(PageClassifier.PageClassificationException.class);
@@ -173,12 +173,10 @@ class PageClassifierTest {
                 .maxRetries(0)
                 .build();
         ChatClient client = ChatClient.create(OpenAiChatModel.builder().options(options).build());
-        return new PageClassifier(client, new VisionImagePreprocessor(256, 0.75f), MAPPER, responseFormat);
+        return new PageClassifier(client, new VisionImagePreprocessor(65_536), MAPPER, responseFormat);
     }
 
-    private static byte[] pngImage() throws IOException {
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        ImageIO.write(new BufferedImage(20, 20, BufferedImage.TYPE_INT_RGB), "png", output);
-        return output.toByteArray();
+    private static BufferedImage pageImage() {
+        return new BufferedImage(20, 20, BufferedImage.TYPE_INT_RGB);
     }
 }

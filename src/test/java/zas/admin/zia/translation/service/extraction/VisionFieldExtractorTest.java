@@ -65,6 +65,36 @@ class VisionFieldExtractorTest {
     }
 
     @Test
+    void parse_confidenceLabels_areConvertedThenCapped() {
+        String answer = """
+                {"fields": {
+                   "biller.gln": {"value": "7601000152916", "evidence": "GLN 7601000152916", "confidence": "high"},
+                   "invoice.date": {"value": "12.03.2024", "evidence": "Datum: 01.01.2020", "confidence": "high"},
+                   "patient.sex": {"value": "female", "evidence": "Frau", "confidence": "medium"}
+                 },
+                 "collections": {"services": [
+                   {"code": {"value": "1001", "evidence": "1001", "confidence": "low"},
+                    "amount": {"value": "120", "evidence": "120.-", "confidence": "unsure"}}
+                 ]}}""";
+
+        PageExtraction page = extractor.parse(answer, 1, REQUEST);
+
+        assertThat(page.fields().get("biller.gln").confidence()).isEqualTo(0.9);
+        assertThat(page.fields().get("invoice.date").confidence()).isEqualTo(0.5);
+        assertThat(page.fields().get("patient.sex").confidence()).isEqualTo(0.6);
+        assertThat(page.collections().get("services").getFirst().get("code").confidence()).isEqualTo(0.3);
+        assertThat(page.collections().get("services").getFirst().get("amount").confidence()).isEqualTo(0.0);
+    }
+
+    @Test
+    void detailedSystemPrompt_definesConfidenceLabels() {
+        assertThat(VisionFieldExtractor.DETAILED_SYSTEM_PROMPT)
+                .contains("\"confidence\" to \"low\"")
+                .contains("exactly the one printed: " + ConfidenceLevel.DEFINITIONS + ".\n- \"page\"")
+                .doesNotContain("between 0 and 1");
+    }
+
+    @Test
     void parse_invalidValues_areDroppedWithWarning() {
         String answer = """
                 {"fields": {"invoice.date": {"value": "sometime", "evidence": "sometime", "confidence": 0.9},
@@ -144,13 +174,26 @@ class VisionFieldExtractorTest {
     }
 
     @Test
-    void systemPrompt_readsOnlyCheckedPositions() {
-        assertThat(VisionFieldExtractor.SYSTEM_PROMPT)
-                .contains("only the items that are checked")
-                .contains("never return an item that is only printed")
-                .contains("Never report the page numbering of the file")
-                .doesNotContain("909")
-                .doesNotContain("tariff");
+    void systemPrompt_detailed_describesEvidenceConfidenceAndPage() {
+        assertThat(VisionFieldExtractor.systemPrompt(false))
+                .contains("Never guess, infer or invent a value")
+                .contains("\"evidence\"", "\"confidence\"", "\"page\"", "\"documentType\"", "\"warnings\"")
+                .contains("Never report the page numbering of the file");
+    }
+
+    @Test
+    void systemPrompt_simple_asksOnlyForTheValues() {
+        assertThat(VisionFieldExtractor.systemPrompt(true))
+                .contains("Never guess, infer or invent a value")
+                .contains("without evidence or comment")
+                .doesNotContain("\"evidence\"", "\"confidence\"", "\"documentType\"", "\"warnings\"");
+    }
+
+    @Test
+    void systemPrompt_containsNoDocumentSpecificRule() {
+        assertThat(List.of(VisionFieldExtractor.systemPrompt(false), VisionFieldExtractor.systemPrompt(true)))
+                .allSatisfy(prompt -> assertThat(prompt)
+                        .doesNotContain("check box", "909", "tariff", "Rechnungsdatum", "medical_invoice"));
     }
 
     @Test
@@ -175,6 +218,56 @@ class VisionFieldExtractorTest {
         Map<String, ExtractedField> row = extraction.collections().get("services").getFirst();
         assertThat(row.get("code").page()).isEqualTo(1);
         assertThat(row.get("amount").page()).isEqualTo(2);
+    }
+
+    @Test
+    void parse_requiredFieldMissing_usesFallbackWhenEnumProvidesUncertainty() {
+        FieldDefinition required = new FieldDefinition("civil_status_detected", FieldType.ENUM, "Attestation?",
+                List.of("true", "false", "UNCLEAR"), false);
+        ExtractionRequest request = new ExtractionRequest("gaime-civil-status", null, null, null, Map.of(), null,
+                List.of(required), List.of(), List.of());
+        String answer = """
+                {"fields": {"civil_status_detected": {"value": null, "evidence": null, "confidence": 0}}}""";
+
+        PageExtraction page = extractor.parse(answer, 1, request);
+
+        assertThat(page.fields()).containsOnlyKeys("civil_status_detected");
+        assertThat(page.fields().get("civil_status_detected")).isEqualTo(new ExtractedField("UNCLEAR", 0.0, 1, null));
+        assertThat(page.warnings()).containsExactly("Required value of 'civil_status_detected' missing on page 1");
+    }
+
+    @Test
+    void parse_requiredFieldMissing_withoutUncertaintyValue_isDroppedWithWarning() {
+        FieldDefinition required = new FieldDefinition("civil_status_detected", FieldType.ENUM, "Attestation?",
+                List.of("true", "false"), false);
+        ExtractionRequest request = new ExtractionRequest("gaime-civil-status", null, null, null, Map.of(), null,
+                List.of(required), List.of(), List.of());
+        String answer = """
+                {"fields": {"civil_status_detected": {"value": null, "evidence": null, "confidence": 0}}}""";
+
+        PageExtraction page = extractor.parse(answer, 1, request);
+
+        assertThat(page.fields()).isEmpty();
+        assertThat(page.warnings()).containsExactly("Required value of 'civil_status_detected' missing on page 1");
+    }
+
+    @Test
+    void parse_simpleAnswer_readsBareValues_andFlagsMissingRequiredOnes() {
+        FieldDefinition civilStatus = new FieldDefinition("civil_status_detected", FieldType.ENUM, "Attestation?",
+                List.of("true", "false", "UNCLEAR"), false);
+        FieldDefinition signed = new FieldDefinition("signature_present", FieldType.ENUM, "Signed?",
+                List.of("true", "false", "UNCLEAR"), false);
+        ExtractionRequest request = new ExtractionRequest("gaime-civil-status", null, null, null, Map.of(), null,
+                List.of(civilStatus, signed), List.of(), List.of(), List.of(), null, true, true);
+        String answer = """
+                {"fields": {"civil_status_detected": "true", "signature_present": null}}""";
+
+        PageExtraction page = extractor.parse(answer, 1, request);
+
+        assertThat(page.fields()).containsOnlyKeys("civil_status_detected", "signature_present");
+        assertThat(page.fields().get("civil_status_detected").value()).isEqualTo("true");
+        assertThat(page.fields().get("signature_present")).isEqualTo(new ExtractedField("UNCLEAR", 0.0, 1, null));
+        assertThat(page.warnings()).containsExactly("Required value of 'signature_present' missing on page 1");
     }
 
     @Test

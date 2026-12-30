@@ -17,6 +17,7 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.web.bind.annotation.RestController;
+import zas.admin.zia.translation.service.TranslationMetadataService;
 import zas.admin.zia.translation.service.TranslationService;
 import zas.admin.zia.translation.service.config.TranslatorAccess;
 import zas.admin.zia.translation.service.dto.TranslationJobResponse;
@@ -58,6 +59,9 @@ class TranslationControllerSecurityTest {
 
     @MockitoBean
     private TranslationService translationService;
+
+    @MockitoBean
+    private TranslationMetadataService metadataService;
 
     @Test
     @WithMockUser(authorities = {OTHER_GROUP, TRANSLATOR_GROUP})

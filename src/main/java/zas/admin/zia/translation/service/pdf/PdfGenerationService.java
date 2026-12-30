@@ -66,6 +66,15 @@ public class PdfGenerationService {
      */
     public byte[] generatePdf(List<String> markdownPages, List<PageLayout> pageLayouts,
                               TargetLanguage targetLanguage) throws IOException {
+        return generatePdf(markdownPages, pageLayouts, targetLanguage, null);
+    }
+
+    /**
+     * Same as {@link #generatePdf(List, List, TargetLanguage)}, the footer naming {@code sourceLanguage} when it is
+     * known (see {@link PdfFooterTexts#withSource}).
+     */
+    public byte[] generatePdf(List<String> markdownPages, List<PageLayout> pageLayouts,
+                              TargetLanguage targetLanguage, String sourceLanguage) throws IOException {
         try (PDDocument document = new PDDocument()) {
             PDFont font = loadFont(document);
             for (int i = 0; i < markdownPages.size(); i++) {
@@ -76,7 +85,7 @@ public class PdfGenerationService {
             if (document.getNumberOfPages() == 0) {
                 document.addPage(new PDPage(PDRectangle.A4));
             }
-            Optional<String> footer = footerTexts.forLanguage(targetLanguage);
+            Optional<String> footer = footerTexts.withSource(targetLanguage, sourceLanguage);
             if (footer.isPresent()) {
                 addFooter(document, font, footer.get());
             }

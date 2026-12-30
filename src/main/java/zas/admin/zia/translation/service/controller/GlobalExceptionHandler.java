@@ -1,6 +1,9 @@
 package zas.admin.zia.translation.service.controller;
 
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -12,6 +15,7 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import zas.admin.zia.translation.service.InvalidDocumentException;
+import zas.admin.zia.translation.service.TranslationCapacityExceededException;
 import zas.admin.zia.translation.service.TranslationProcessingException;
 import zas.admin.zia.translation.service.dto.ErrorResponse;
 
@@ -23,6 +27,9 @@ import java.util.stream.Collectors;
 @RestControllerAdvice
 class GlobalExceptionHandler {
 
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+    private static final String CAPACITY_RETRY_AFTER_SECONDS = "30";
+
     @ExceptionHandler(InvalidDocumentException.class)
     ResponseEntity<ErrorResponse> handleInvalidDocument(InvalidDocumentException ex) {
         return buildResponse(HttpStatus.BAD_REQUEST, ex.getMessage());
@@ -30,7 +37,17 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(TranslationProcessingException.class)
     ResponseEntity<ErrorResponse> handleTranslationProcessing(TranslationProcessingException ex) {
+        // The response only carries the generic message: log the cause (e.g. IncompleteGenerationException when
+        // the model hit its max-tokens cap), or a 422 cannot be diagnosed.
+        log.warn("Translation processing failed: {}", ex.getMessage(), ex);
         return buildResponse(HttpStatus.UNPROCESSABLE_ENTITY, ex.getMessage());
+    }
+
+    @ExceptionHandler(TranslationCapacityExceededException.class)
+    ResponseEntity<ErrorResponse> handleCapacityExceeded(TranslationCapacityExceededException ex) {
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, CAPACITY_RETRY_AFTER_SECONDS)
+                .body(new ErrorResponse(HttpStatus.TOO_MANY_REQUESTS.value(), ex.getMessage(), Instant.now()));
     }
 
     @ExceptionHandler(MissingServletRequestParameterException.class)
@@ -55,8 +72,9 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(MaxUploadSizeExceededException.class)
     ResponseEntity<ErrorResponse> handleMaxUploadSize(MaxUploadSizeExceededException ex, HttpServletRequest request) {
-        // the extraction API answers 413; the multipart limit is hit before the handler is resolved
-        HttpStatus status = request.getRequestURI().contains(ExtractionController.BASE_PATH)
+        // the extraction and OCR APIs answer 413; the multipart limit is hit before the handler is resolved
+        String uri = request.getRequestURI();
+        HttpStatus status = uri.contains(ExtractionController.BASE_PATH) || uri.contains(OcrController.BASE_PATH)
                 ? HttpStatus.CONTENT_TOO_LARGE
                 : HttpStatus.BAD_REQUEST;
         return buildResponse(status, "File size exceeds the maximum allowed limit.");
@@ -79,6 +97,7 @@ class GlobalExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     ResponseEntity<ErrorResponse> handleGeneric(Exception ex) {
+        log.error("Unexpected error", ex);
         return buildResponse(HttpStatus.INTERNAL_SERVER_ERROR, "An unexpected error occurred.");
     }
 
